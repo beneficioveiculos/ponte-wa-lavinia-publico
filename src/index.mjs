@@ -2,6 +2,7 @@
 // Roda 24h no Railway. Recebe a mensagem do cliente, chama a Lavinia no Supabase
 // e devolve a resposta pelo mesmo WhatsApp, respeitando o tempo de "digitando".
 // Envia tambem a FILA (agradecimento, Google, reengajamento) que o dono decide na tela.
+// E avisa o sistema o que o cliente disse (veiculo, agendamento, pedido de humano).
 import * as Baileys from "@whiskeysockets/baileys";
 
 // o pacote exporta de dois jeitos dependendo da versao: aceita os dois
@@ -101,6 +102,22 @@ async function registrarAtendimento(telefone, doCliente, daIa, dados) {
     if (!r.ok || j.ok === false) console.log("registrar falhou:", j.erro || r.status);
   } catch (e) {
     console.log("registrar falhou:", String(e?.message || e));
+  }
+}
+
+/* Depois de responder, avisa o sistema o que o cliente disse: veiculo, se
+   quer agendar, se pediu humano. Roda depois da resposta, sem atrapalhar. */
+async function interpretarConversa(telefone, texto) {
+  try {
+    const hist = (historico.get(telefone) || []).slice(-10);
+    await fetch(SUPABASE_URL + "/functions/v1/interpretar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: CHAVE },
+      body: JSON.stringify({ texto: texto, historico: hist, telefone: telefone }),
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (e) {
+    console.log("interpretar falhou -", String((e && e.message) || e));
   }
 }
 
@@ -245,6 +262,9 @@ async function tratar(m) {
   // sobe o atendimento para o dashboard da Lavinia IA
   const textoFinal = partes.map(function (x) { return String(x || "").trim(); }).filter(Boolean).join("\n");
   if (textoFinal) registrarAtendimento(telefone, limpo, textoFinal, dados);
+
+  // manda o que ele disse para o sistema (veiculo, agendamento, humano)
+  interpretarConversa(telefone, limpo);
 }
 
 // ---------- fila de envio (agradecimento, Google, reengajamento) ----------
