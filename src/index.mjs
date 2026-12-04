@@ -154,6 +154,31 @@ async function conectar() {
   });
 }
 
+/* O WhatsApp novo identifica o contato por um ID interno (LID, terminado em
+   "@lid"), nao pelo telefone. Usando o remoteJid cru, o numero gravado saia
+   errado: o dono entrou com 28999768274 e o sistema salvou 32998264847.
+   O telefone verdadeiro vem em remoteJidAlt/participantAlt/senderPn. */
+function telefoneDe(m, jid) {
+  const cands = [
+    m.key?.remoteJidAlt,
+    m.key?.participantAlt,
+    m.key?.senderPn,
+    m.key?.participantPn,
+    jid,
+  ];
+  for (const c of cands) {
+    const s = String(c || "");
+    if (!s.endsWith("@s.whatsapp.net")) continue;
+    const d = s.split("@")[0].split(":")[0].replace(/\D/g, "");
+    if (d.length >= 10 && d.length <= 13) return d;
+  }
+  if (!jid.endsWith("@lid")) {
+    const d = jid.split("@")[0].split(":")[0].replace(/\D/g, "");
+    if (d.length >= 10 && d.length <= 13) return d;
+  }
+  return "";
+}
+
 async function tratar(m) {
   const jid = m.key?.remoteJid || "";
   if (!jid || jid.endsWith("@g.us")) return;
@@ -168,7 +193,12 @@ async function tratar(m) {
   const limpo = String(texto).trim();
   if (!limpo) return;
 
-  const telefone = jid.split("@")[0].replace(/\D/g, "");
+  const telefone = telefoneDe(m, jid);
+  if (!telefone) {
+    console.log("SEM TELEFONE de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)",
+                "| participantAlt:", m.key?.participantAlt || "(vazio)");
+    return;
+  }
   estado.ultimaMensagem = new Date().toISOString();
   guardarHistorico(telefone, "cliente", limpo);
   console.log("recebi de", telefone, ":", limpo.slice(0, 80));
