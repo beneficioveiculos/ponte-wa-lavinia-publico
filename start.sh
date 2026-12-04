@@ -1,4 +1,3 @@
-#!/bin/bash
 set -e
 mkdir -p /app
 cd /app
