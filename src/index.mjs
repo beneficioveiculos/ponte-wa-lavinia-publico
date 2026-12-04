@@ -1,17 +1,18 @@
-// Ponte WhatsApp <-> Lavinia (QR Code + codigo de pareamento)
+// Ponte WhatsApp <-> Lavinia (QR Code)
+// Roda 24h no Railway. Recebe a mensagem do cliente, chama a Lavinia no Supabase
+// e devolve a resposta pelo mesmo WhatsApp, respeitando o tempo de "digitando".
 import * as Baileys from "@whiskeysockets/baileys";
 
+// o pacote exporta de dois jeitos dependendo da versao: aceita os dois
 const makeWASocket = Baileys.makeWASocket || Baileys.default?.makeWASocket;
 const useMultiFileAuthState = Baileys.useMultiFileAuthState || Baileys.default?.useMultiFileAuthState;
 const DisconnectReason = Baileys.DisconnectReason || Baileys.default?.DisconnectReason;
 const fetchLatestBaileysVersion = Baileys.fetchLatestBaileysVersion || Baileys.default?.fetchLatestBaileysVersion;
-const Browsers = Baileys.Browsers || Baileys.default?.Browsers;
 
 if (typeof makeWASocket !== "function") {
   console.error("Baileys nao carregou corretamente (makeWASocket ausente).");
   process.exit(1);
 }
-import QRCodeLib from "qrcode";
 import qrcode from "qrcode-terminal";
 import pino from "pino";
 import http from "node:http";
@@ -21,14 +22,15 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const CHAVE = process.env.SUPABASE_CHAVE || "";
 const PORTA = Number(process.env.PORT || 8080);
 const PASTA_AUTH = process.env.AUTH_DIR || "./auth";
-const PAREAmento = (process.env.PAIRING_NUMBER || "").replace(/\D/g, "");
 const LOG = pino({ level: "info" });
 
-const estado = { conectado: false, numero: null, desde: null, ultimaMensagem: null, erros: 0, respostas: 0, codigoPareamento: null };
+// estado simples para o painel/health
+const estado = { conectado: false, numero: null, desde: null, ultimaMensagem: null, erros: 0, respostas: 0 };
 let sock = null;
 let qrAtual = null;
-const historico = new Map();
 
+// ---------- historico em memoria por contato (ultimas 20 falas) ----------
+const historico = new Map();
 function guardarHistorico(telefone, de, texto) {
   const lista = historico.get(telefone) || [];
   lista.push({ de, texto });
@@ -36,9 +38,10 @@ function guardarHistorico(telefone, de, texto) {
   historico.set(telefone, lista);
 }
 
+// ---------- fala com a Lavinia ----------
 /* O Google devolve 503 "high demand" de vez em quando, por poucos segundos.
    Antes a ponte desistia na primeira falha e o cliente recebia "tive um
-   probleminha" no meio de uma venda. Agora insiste antes de desistir. */
+   probleminha". Agora tenta de novo antes de desistir. */
 const ESPERAS = [0, 1200, 2500, 4000];
 
 async function chamarLavinia(telefone, texto) {
@@ -72,8 +75,33 @@ async function chamarLavinia(telefone, texto) {
   throw new Error(ultimoErro);
 }
 
+/* Registra o atendimento no banco para o dashboard da Lavinia IA.
+   Nao pode atrapalhar a resposta: se falhar, so avisa no log. */
+async function registrarAtendimento(telefone, doCliente, daIa, dados) {
+  try {
+    const r = await fetch(SUPABASE_URL + "/functions/v1/registrar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: CHAVE },
+      body: JSON.stringify({
+        telefone,
+        texto_cliente: doCliente,
+        resposta: daIa,
+        tokens_entrada: dados?.tokens_entrada || 0,
+        tokens_saida: dados?.tokens_saida || 0,
+        custo_usd: (Number(dados?.custo_brl) || 0) / 5.93,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) console.log("registrar falhou:", j.erro || r.status);
+  } catch (e) {
+    console.log("registrar falhou:", String(e?.message || e));
+  }
+}
+
 function esperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+// ---------- conecta ----------
 async function conectar() {
   const { state, saveCreds } = await useMultiFileAuthState(PASTA_AUTH);
   const { version } = await fetchLatestBaileysVersion();
@@ -82,25 +110,12 @@ async function conectar() {
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    browser: (Browsers && Browsers.ubuntu) ? Browsers.ubuntu("Chrome") : ["Vitrine Auto", "Chrome", "1.0"],
+    browser: ["Vitrine Auto", "Chrome", "1.0"],
     markOnlineOnConnect: false,
     syncFullHistory: false,
   });
 
   sock.ev.on("creds.update", saveCreds);
-
-  // codigo de pareamento (mais facil que QR): aparece em /codigo
-  if (!state.creds.registered && PAREAmento && PAREAmento.length >= 12) {
-    setTimeout(async () => {
-      try {
-        const codigo = await sock.requestPairingCode(PAREAmento);
-        estado.codigoPareamento = codigo;
-        console.log("CODIGO DE PAREAMENTO:", codigo);
-      } catch (e) {
-        console.log("falha ao pedir codigo:", e.message);
-      }
-    }, 4000);
-  }
 
   sock.ev.on("connection.update", async (u) => {
     const { connection, lastDisconnect, qr } = u;
@@ -113,24 +128,28 @@ async function conectar() {
       estado.conectado = true;
       estado.desde = new Date().toISOString();
       estado.numero = sock.user?.id?.split(":")[0] || null;
-      estado.codigoPareamento = null;
       qrAtual = null;
       console.log("CONECTADO como", estado.numero);
     }
     if (connection === "close") {
       estado.conectado = false;
       const codigo = lastDisconnect?.error?.output?.statusCode;
-      console.log("Conexao caiu. codigo", codigo);
-      if (codigo !== DisconnectReason.loggedOut) setTimeout(conectar, 3000);
-      else console.log("Sessao encerrada (logout). Apague a pasta auth e escaneie de novo.");
+      const deveReconectar = codigo !== DisconnectReason.loggedOut;
+      console.log("Conexao caiu. codigo", codigo, "reconectar:", deveReconectar);
+      if (deveReconectar) setTimeout(conectar, 3000);
+      else console.log("Sessao encerrada (logout). Apague ./auth e escaneie de novo.");
     }
   });
 
   sock.ev.on("messages.upsert", async (ev) => {
     if (ev.type !== "notify") return;
     for (const m of ev.messages) {
-      try { await tratar(m); }
-      catch (e) { estado.erros++; LOG.error({ erro: String(e?.message || e) }, "falha ao tratar mensagem"); }
+      try {
+        await tratar(m);
+      } catch (e) {
+        estado.erros++;
+        LOG.error({ erro: String(e?.message || e) }, "falha ao tratar mensagem");
+      }
     }
   });
 }
@@ -162,8 +181,7 @@ async function tratar(m) {
   } catch (e) {
     console.log("erro na Lavinia:", e.message);
     /* Falhou de verdade depois das tentativas. Em vez de "tive um
-       probleminha" (que esfria a venda), mantem a conversa viva e ganha
-       tempo para a equipe assumir. */
+       probleminha" (que esfria a venda), mantem a conversa viva. */
     await esperar(1500);
     try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
     await esperar(2200);
@@ -175,8 +193,8 @@ async function tratar(m) {
     return;
   }
 
-  const partes = Array.isArray(dados.partes) && dados.partes.length ? dados.partes : [dados.resposta || dados.texto || ""];
-  const esperas = Array.isArray(dados.esperas_ms) ? dados.esperas_ms : [];
+  const partes = Array.isArray(dados.partes) && dados.partes.length ? dados.partes : [dados.resposta];
+  const esperas = Array.isArray(dados.esperas_ms) && dados.esperas_ms.length ? dados.esperas_ms : [];
 
   for (let i = 0; i < partes.length; i++) {
     const t = String(partes[i] || "").trim();
@@ -189,38 +207,31 @@ async function tratar(m) {
     estado.respostas++;
   }
   try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
+
+  // sobe o atendimento para o dashboard da Lavinia IA
+  const textoFinal = partes.map(function (x) { return String(x || "").trim(); }).filter(Boolean).join("\n");
+  if (textoFinal) registrarAtendimento(telefone, limpo, textoFinal, dados);
 }
 
+// ---------- servidor para saude e QR ----------
 const servidor = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
-
-  if (url.pathname === "/qr.png") {
-    if (!qrAtual) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ erro: estado.conectado ? "ja conectado" : "qr ainda nao gerado" }));
-    }
-    try {
-      const png = await QRCodeLib.toBuffer(qrAtual, { type: "png", width: 720, margin: 2 });
-      res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
-      return res.end(png);
-    } catch (e) {
-      res.writeHead(500);
-      return res.end("erro ao gerar imagem");
-    }
-  }
-
-  if (url.pathname === "/codigo") {
-    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    return res.end(JSON.stringify({ codigo: estado.codigoPareamento, conectado: estado.conectado, numero: estado.numero }));
-  }
-
   if (url.pathname === "/qr") {
+    if (estado.conectado) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end("<h2>WhatsApp conectado</h2><p>Numero: " + (estado.numero || "?") + "</p>");
+    }
+    if (!qrAtual) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end("<h2>Gerando QR...</h2><p>Atualize em 5 segundos.</p><meta http-equiv='refresh' content='5'>");
+    }
+    const QRCode = await import("qrcode-terminal");
+    let svg = "";
+    QRCode.default.generate(qrAtual, { small: true }, (q) => { svg = q; });
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    if (estado.conectado) return res.end("<h2>WhatsApp conectado</h2><p>Numero: " + (estado.numero || "?") + "</p>");
-    return res.end("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='refresh' content='15'></head><body style='font-family:sans-serif;text-align:center;background:#fff'><h2>Escaneie no WhatsApp</h2><img src='/qr.png?t=" + Date.now() + "' style='width:min(90vw,420px);image-rendering:pixelated'><p>WhatsApp &gt; Aparelhos conectados &gt; Conectar aparelho</p></body></html>");
+    return res.end("<h2>Escaneie no WhatsApp</h2><pre style='font-size:10px;line-height:10px'>" + svg + "</pre><meta http-equiv='refresh' content='20'>");
   }
-
-  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(estado, null, 1));
 });
 servidor.listen(PORTA, () => console.log("ponte no ar na porta", PORTA));
