@@ -1,15 +1,17 @@
-// Ponte WhatsApp <-> Lavinia (QR Code)
+// Ponte WhatsApp <-> Lavinia (QR Code + codigo de pareamento)
 import * as Baileys from "@whiskeysockets/baileys";
 
 const makeWASocket = Baileys.makeWASocket || Baileys.default?.makeWASocket;
 const useMultiFileAuthState = Baileys.useMultiFileAuthState || Baileys.default?.useMultiFileAuthState;
 const DisconnectReason = Baileys.DisconnectReason || Baileys.default?.DisconnectReason;
 const fetchLatestBaileysVersion = Baileys.fetchLatestBaileysVersion || Baileys.default?.fetchLatestBaileysVersion;
+const Browsers = Baileys.Browsers || Baileys.default?.Browsers;
 
 if (typeof makeWASocket !== "function") {
   console.error("Baileys nao carregou corretamente (makeWASocket ausente).");
   process.exit(1);
 }
+import QRCodeLib from "qrcode";
 import qrcode from "qrcode-terminal";
 import pino from "pino";
 import http from "node:http";
@@ -19,13 +21,14 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const CHAVE = process.env.SUPABASE_CHAVE || "";
 const PORTA = Number(process.env.PORT || 8080);
 const PASTA_AUTH = process.env.AUTH_DIR || "./auth";
+const PAREAmento = (process.env.PAIRING_NUMBER || "").replace(/\D/g, "");
 const LOG = pino({ level: "info" });
 
-const estado = { conectado: false, numero: null, desde: null, ultimaMensagem: null, erros: 0, respostas: 0 };
+const estado = { conectado: false, numero: null, desde: null, ultimaMensagem: null, erros: 0, respostas: 0, codigoPareamento: null };
 let sock = null;
 let qrAtual = null;
-
 const historico = new Map();
+
 function guardarHistorico(telefone, de, texto) {
   const lista = historico.get(telefone) || [];
   lista.push({ de, texto });
@@ -38,10 +41,12 @@ async function chamarLavinia(telefone, texto) {
   const resp = await fetch(SUPABASE_URL + "/functions/v1/atendimento/mensagem", {
     method: "POST",
     headers: { "Content-Type": "application/json", apikey: CHAVE },
-    body: JSON.stringify({ texto, historico: hist }),
+    body: JSON.stringify({ texto, historico: hist, telefone }),
   });
-  const dados = await resp.json().catch(() => ({}));
-  if (!resp.ok || !dados.ok) {
+  const textoResp = await resp.text();
+  let dados = {};
+  try { dados = JSON.parse(textoResp); } catch (e) { dados = { ok: false, erro: textoResp.slice(0, 200) }; }
+  if (!resp.ok || dados.ok === false) {
     throw new Error("Lavinia: " + (dados.erro || resp.status));
   }
   return dados;
@@ -57,47 +62,55 @@ async function conectar() {
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    browser: ["Vitrine Auto", "Chrome", "1.0"],
+    browser: (Browsers && Browsers.ubuntu) ? Browsers.ubuntu("Chrome") : ["Vitrine Auto", "Chrome", "1.0"],
     markOnlineOnConnect: false,
     syncFullHistory: false,
   });
 
   sock.ev.on("creds.update", saveCreds);
 
+  // codigo de pareamento (mais facil que QR): aparece em /codigo
+  if (!state.creds.registered && PAREAmento && PAREAmento.length >= 12) {
+    setTimeout(async () => {
+      try {
+        const codigo = await sock.requestPairingCode(PAREAmento);
+        estado.codigoPareamento = codigo;
+        console.log("CODIGO DE PAREAMENTO:", codigo);
+      } catch (e) {
+        console.log("falha ao pedir codigo:", e.message);
+      }
+    }, 4000);
+  }
+
   sock.ev.on("connection.update", async (u) => {
     const { connection, lastDisconnect, qr } = u;
     if (qr) {
       qrAtual = qr;
-      console.log("\n=== ESCANEIE O QR CODE NO WHATSAPP (28 99988-6075) ===\n");
+      console.log("QR gerado (veja /qr ou /qr.png)");
       qrcode.generate(qr, { small: true });
-      console.log("\nO QR aparece tambem em /qr\n");
     }
     if (connection === "open") {
       estado.conectado = true;
       estado.desde = new Date().toISOString();
       estado.numero = sock.user?.id?.split(":")[0] || null;
+      estado.codigoPareamento = null;
       qrAtual = null;
       console.log("CONECTADO como", estado.numero);
     }
     if (connection === "close") {
       estado.conectado = false;
       const codigo = lastDisconnect?.error?.output?.statusCode;
-      const deveReconectar = codigo !== DisconnectReason.loggedOut;
-      console.log("Conexao caiu. codigo", codigo, "reconectar:", deveReconectar);
-      if (deveReconectar) setTimeout(conectar, 3000);
-      else console.log("Sessao encerrada (logout). Apague ./auth e escaneie de novo.");
+      console.log("Conexao caiu. codigo", codigo);
+      if (codigo !== DisconnectReason.loggedOut) setTimeout(conectar, 3000);
+      else console.log("Sessao encerrada (logout). Apague a pasta auth e escaneie de novo.");
     }
   });
 
   sock.ev.on("messages.upsert", async (ev) => {
     if (ev.type !== "notify") return;
     for (const m of ev.messages) {
-      try {
-        await tratar(m);
-      } catch (e) {
-        estado.erros++;
-        LOG.error({ erro: String(e?.message || e) }, "falha ao tratar mensagem");
-      }
+      try { await tratar(m); }
+      catch (e) { estado.erros++; LOG.error({ erro: String(e?.message || e) }, "falha ao tratar mensagem"); }
     }
   });
 }
@@ -119,6 +132,7 @@ async function tratar(m) {
   const telefone = jid.split("@")[0].replace(/\D/g, "");
   estado.ultimaMensagem = new Date().toISOString();
   guardarHistorico(telefone, "cliente", limpo);
+  console.log("recebi de", telefone, ":", limpo.slice(0, 80));
 
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
 
@@ -132,8 +146,8 @@ async function tratar(m) {
     return;
   }
 
-  const partes = Array.isArray(dados.partes) && dados.partes.length ? dados.partes : [dados.resposta];
-  const esperas = Array.isArray(dados.esperas_ms) && dados.esperas_ms.length ? dados.esperas_ms : [];
+  const partes = Array.isArray(dados.partes) && dados.partes.length ? dados.partes : [dados.resposta || dados.texto || ""];
+  const esperas = Array.isArray(dados.esperas_ms) ? dados.esperas_ms : [];
 
   for (let i = 0; i < partes.length; i++) {
     const t = String(partes[i] || "").trim();
@@ -150,22 +164,34 @@ async function tratar(m) {
 
 const servidor = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
-  if (url.pathname === "/qr") {
-    if (estado.conectado) {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      return res.end("<h2>WhatsApp conectado</h2><p>Numero: " + (estado.numero || "?") + "</p>");
-    }
+
+  if (url.pathname === "/qr.png") {
     if (!qrAtual) {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      return res.end("<h2>Gerando QR...</h2><meta http-equiv='refresh' content='5'>");
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ erro: estado.conectado ? "ja conectado" : "qr ainda nao gerado" }));
     }
-    const QRCode = await import("qrcode-terminal");
-    let arte = "";
-    QRCode.default.generate(qrAtual, { small: true }, (q) => { arte = q; });
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    return res.end("<h2>Escaneie no WhatsApp</h2><pre style='font-size:10px;line-height:10px'>" + arte + "</pre><meta http-equiv='refresh' content='20'>");
+    try {
+      const png = await QRCodeLib.toBuffer(qrAtual, { type: "png", width: 720, margin: 2 });
+      res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
+      return res.end(png);
+    } catch (e) {
+      res.writeHead(500);
+      return res.end("erro ao gerar imagem");
+    }
   }
-  res.writeHead(200, { "Content-Type": "application/json" });
+
+  if (url.pathname === "/codigo") {
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    return res.end(JSON.stringify({ codigo: estado.codigoPareamento, conectado: estado.conectado, numero: estado.numero }));
+  }
+
+  if (url.pathname === "/qr") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    if (estado.conectado) return res.end("<h2>WhatsApp conectado</h2><p>Numero: " + (estado.numero || "?") + "</p>");
+    return res.end("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='refresh' content='15'></head><body style='font-family:sans-serif;text-align:center;background:#fff'><h2>Escaneie no WhatsApp</h2><img src='/qr.png?t=" + Date.now() + "' style='width:min(90vw,420px);image-rendering:pixelated'><p>WhatsApp &gt; Aparelhos conectados &gt; Conectar aparelho</p></body></html>");
+  }
+
+  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify(estado, null, 1));
 });
 servidor.listen(PORTA, () => console.log("ponte no ar na porta", PORTA));
