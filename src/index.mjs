@@ -1,11 +1,9 @@
 // Ponte WhatsApp <-> Lavinia (QR Code)
 // Roda 24h no Railway. Recebe a mensagem do cliente, chama a Lavinia no Supabase
 // e devolve a resposta pelo mesmo WhatsApp, respeitando o tempo de "digitando".
-// Envia tambem a FILA (agradecimento, Google, reengajamento) que o dono decide na tela.
-// E avisa o sistema o que o cliente disse (veiculo, agendamento, pedido de humano).
+// Envia tambem a FILA (agendamento, lembretes, Google, reengajamento, alerta).
 import * as Baileys from "@whiskeysockets/baileys";
 
-// o pacote exporta de dois jeitos dependendo da versao: aceita os dois
 const makeWASocket = Baileys.makeWASocket || Baileys.default?.makeWASocket;
 const useMultiFileAuthState = Baileys.useMultiFileAuthState || Baileys.default?.useMultiFileAuthState;
 const DisconnectReason = Baileys.DisconnectReason || Baileys.default?.DisconnectReason;
@@ -27,10 +25,9 @@ const PORTA = Number(process.env.PORT || 8080);
 const PASTA_AUTH = process.env.AUTH_DIR || "./auth";
 const LOG = pino({ level: "info" });
 
-// estado simples para o painel/health
 const estado = {
   conectado: false, numero: null, desde: null, ultimaMensagem: null,
-  erros: 0, respostas: 0, proativas: 0,
+  erros: 0, respostas: 0, proativas: 0, repetidas: 0,
 };
 let sock = null;
 let qrAtual = null;
@@ -44,10 +41,20 @@ function guardarHistorico(telefone, de, texto) {
   historico.set(telefone, lista);
 }
 
+/* O WhatsApp entrega o MESMO evento mais de uma vez (conexao instavel,
+   reconexao, sync). Sem isso a Lavinia responde duas vezes a mesma coisa:
+   foi o que aconteceu em 04/12 as 00:27, a mesma frase saiu 2x. */
+const jaVi = new Map();
+function repetida(id) {
+  if (!id) return false;
+  const agora = Date.now();
+  for (const [k, t] of jaVi) if (agora - t > 600000) jaVi.delete(k);
+  if (jaVi.has(id)) return true;
+  jaVi.set(id, agora);
+  return false;
+}
+
 // ---------- fala com a Lavinia ----------
-/* O Google devolve 503 "high demand" de vez em quando, por poucos segundos.
-   Antes a ponte desistia na primeira falha e o cliente recebia "tive um
-   probleminha". Agora tenta de novo antes de desistir. */
 const ESPERAS = [0, 1200, 2500, 4000];
 
 async function chamarLavinia(telefone, texto) {
@@ -81,8 +88,6 @@ async function chamarLavinia(telefone, texto) {
   throw new Error(ultimoErro);
 }
 
-/* Registra o atendimento no banco para o dashboard da Lavinia IA.
-   Nao pode atrapalhar a resposta: se falhar, so avisa no log. */
 async function registrarAtendimento(telefone, doCliente, daIa, dados) {
   try {
     const r = await fetch(SUPABASE_URL + "/functions/v1/registrar", {
@@ -105,8 +110,6 @@ async function registrarAtendimento(telefone, doCliente, daIa, dados) {
   }
 }
 
-/* Depois de responder, avisa o sistema o que o cliente disse: veiculo, se
-   quer agendar, se pediu humano. Roda depois da resposta, sem atrapalhar. */
 async function interpretarConversa(telefone, texto) {
   try {
     const hist = (historico.get(telefone) || []).slice(-10);
@@ -177,17 +180,9 @@ async function conectar() {
 }
 
 /* O WhatsApp novo identifica o contato por um ID interno (LID, terminado em
-   "@lid"), nao pelo telefone. Usando o remoteJid cru, o numero gravado saia
-   errado: o dono entrou com 28999768274 e o sistema salvou 32998264847.
-   O telefone verdadeiro vem em remoteJidAlt/participantAlt/senderPn. */
+   "@lid"), nao pelo telefone. O telefone verdadeiro vem em remoteJidAlt. */
 function telefoneDe(m, jid) {
-  const cands = [
-    m.key?.remoteJidAlt,
-    m.key?.participantAlt,
-    m.key?.senderPn,
-    m.key?.participantPn,
-    jid,
-  ];
+  const cands = [m.key?.remoteJidAlt, m.key?.participantAlt, m.key?.senderPn, m.key?.participantPn, jid];
   for (const c of cands) {
     const s = String(c || "");
     if (!s.endsWith("@s.whatsapp.net")) continue;
@@ -206,6 +201,11 @@ async function tratar(m) {
   if (!jid || jid.endsWith("@g.us")) return;
   if (jid === "status@broadcast") return;
   if (m.key?.fromMe) return;
+  if (repetida(m.key?.id)) {
+    estado.repetidas = (estado.repetidas || 0) + 1;
+    console.log("mensagem repetida ignorada:", m.key?.id);
+    return;
+  }
   const texto =
     m.message?.conversation ||
     m.message?.extendedTextMessage?.text ||
@@ -231,8 +231,6 @@ async function tratar(m) {
     dados = await chamarLavinia(telefone, limpo);
   } catch (e) {
     console.log("erro na Lavinia:", e.message);
-    /* Falhou de verdade depois das tentativas. Em vez de "tive um
-       probleminha" (que esfria a venda), mantem a conversa viva. */
     await esperar(1500);
     try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
     await esperar(2200);
@@ -259,18 +257,13 @@ async function tratar(m) {
   }
   try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
 
-  // sobe o atendimento para o dashboard da Lavinia IA
   const textoFinal = partes.map(function (x) { return String(x || "").trim(); }).filter(Boolean).join("\n");
   if (textoFinal) registrarAtendimento(telefone, limpo, textoFinal, dados);
 
-  // manda o que ele disse para o sistema (veiculo, agendamento, humano)
   interpretarConversa(telefone, limpo);
 }
 
-// ---------- fila de envio (agradecimento, Google, reengajamento) ----------
-/* Estas mensagens NAO nascem de uma conversa: o dono decide na tela e a
-   mensagem tem de sair sozinha na hora certa. A ponte busca a fila a cada
-   30 segundos, envia pelo WhatsApp e avisa o Supabase do resultado. */
+// ---------- fila de envio ----------
 async function marcarFila(id, erro) {
   try {
     await fetch(SUPABASE_URL + "/functions/v1/admin/fila/" + id, {
@@ -341,7 +334,6 @@ servidor.listen(PORTA, () => console.log("ponte no ar na porta", PORTA));
 
 fs.mkdirSync(PASTA_AUTH, { recursive: true });
 
-// busca a fila ao conectar e depois a cada 30 segundos
 setTimeout(() => { if (estado.conectado) buscarFila(); }, 15000);
 setInterval(() => { if (estado.conectado) buscarFila(); }, 30000);
 
