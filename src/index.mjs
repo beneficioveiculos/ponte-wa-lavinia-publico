@@ -1,6 +1,7 @@
 // Ponte WhatsApp <-> Lavinia (QR Code)
 // Roda 24h no Railway. Recebe a mensagem do cliente, chama a Lavinia no Supabase
 // e devolve a resposta pelo mesmo WhatsApp, respeitando o tempo de "digitando".
+// Envia tambem a FILA (agradecimento, Google, reengajamento) que o dono decide na tela.
 import * as Baileys from "@whiskeysockets/baileys";
 
 // o pacote exporta de dois jeitos dependendo da versao: aceita os dois
@@ -20,12 +21,16 @@ import fs from "node:fs";
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const CHAVE = process.env.SUPABASE_CHAVE || "";
+const SENHA_PAINEL = process.env.SENHA_PAINEL || "";
 const PORTA = Number(process.env.PORT || 8080);
 const PASTA_AUTH = process.env.AUTH_DIR || "./auth";
 const LOG = pino({ level: "info" });
 
 // estado simples para o painel/health
-const estado = { conectado: false, numero: null, desde: null, ultimaMensagem: null, erros: 0, respostas: 0 };
+const estado = {
+  conectado: false, numero: null, desde: null, ultimaMensagem: null,
+  erros: 0, respostas: 0, proativas: 0,
+};
 let sock = null;
 let qrAtual = null;
 
@@ -121,7 +126,7 @@ async function conectar() {
     const { connection, lastDisconnect, qr } = u;
     if (qr) {
       qrAtual = qr;
-      console.log("QR gerado (veja /qr ou /qr.png)");
+      console.log("QR gerado (veja /qr)");
       qrcode.generate(qr, { small: true });
     }
     if (connection === "open") {
@@ -195,8 +200,7 @@ async function tratar(m) {
 
   const telefone = telefoneDe(m, jid);
   if (!telefone) {
-    console.log("SEM TELEFONE de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)",
-                "| participantAlt:", m.key?.participantAlt || "(vazio)");
+    console.log("SEM TELEFONE de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
     return;
   }
   estado.ultimaMensagem = new Date().toISOString();
@@ -243,6 +247,55 @@ async function tratar(m) {
   if (textoFinal) registrarAtendimento(telefone, limpo, textoFinal, dados);
 }
 
+// ---------- fila de envio (agradecimento, Google, reengajamento) ----------
+/* Estas mensagens NAO nascem de uma conversa: o dono decide na tela e a
+   mensagem tem de sair sozinha na hora certa. A ponte busca a fila a cada
+   30 segundos, envia pelo WhatsApp e avisa o Supabase do resultado. */
+async function marcarFila(id, erro) {
+  try {
+    await fetch(SUPABASE_URL + "/functions/v1/admin/fila/" + id, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: CHAVE, "x-senha": SENHA_PAINEL },
+      body: JSON.stringify(erro ? { erro: erro } : {}),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e) { /* o proximo ciclo tenta de novo */ }
+}
+
+async function buscarFila() {
+  if (!SENHA_PAINEL) return;
+  try {
+    const r = await fetch(SUPABASE_URL + "/functions/v1/admin/fila", {
+      headers: { apikey: CHAVE, "x-senha": SENHA_PAINEL },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    const lista = Array.isArray(d && d.fila) ? d.fila : [];
+    for (const item of lista) {
+      const fone = String(item.telefone || "").replace(/\D/g, "");
+      if (fone.length < 10) continue;
+      const destino = fone.length <= 11 ? "55" + fone : fone;
+      const jid = destino + "@s.whatsapp.net";
+      try {
+        try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
+        await esperar(1200);
+        await sock.sendMessage(jid, { text: String(item.texto || "") });
+        try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
+        await marcarFila(item.id, null);
+        estado.proativas = (estado.proativas || 0) + 1;
+        console.log("fila: enviei", item.motivo, "para", fone);
+      } catch (e) {
+        const erro = String((e && e.message) || e).slice(0, 200);
+        console.log("fila: falhou", item.motivo, "para", fone, "-", erro);
+        await marcarFila(item.id, erro);
+      }
+    }
+  } catch (e) {
+    console.log("fila: busca falhou -", String((e && e.message) || e));
+  }
+}
+
 // ---------- servidor para saude e QR ----------
 const servidor = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
@@ -267,6 +320,10 @@ const servidor = http.createServer(async (req, res) => {
 servidor.listen(PORTA, () => console.log("ponte no ar na porta", PORTA));
 
 fs.mkdirSync(PASTA_AUTH, { recursive: true });
+
+// busca a fila ao conectar e depois a cada 30 segundos
+setTimeout(() => { if (estado.conectado) buscarFila(); }, 15000);
+setInterval(() => { if (estado.conectado) buscarFila(); }, 30000);
 
 conectar().catch((e) => {
   LOG.error({ erro: String(e?.message || e) }, "nao consegui iniciar");
