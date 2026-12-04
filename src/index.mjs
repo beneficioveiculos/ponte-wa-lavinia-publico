@@ -36,20 +36,40 @@ function guardarHistorico(telefone, de, texto) {
   historico.set(telefone, lista);
 }
 
+/* O Google devolve 503 "high demand" de vez em quando, por poucos segundos.
+   Antes a ponte desistia na primeira falha e o cliente recebia "tive um
+   probleminha" no meio de uma venda. Agora insiste antes de desistir. */
+const ESPERAS = [0, 1200, 2500, 4000];
+
 async function chamarLavinia(telefone, texto) {
   const hist = (historico.get(telefone) || []).slice(-10);
-  const resp = await fetch(SUPABASE_URL + "/functions/v1/atendimento/mensagem", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", apikey: CHAVE },
-    body: JSON.stringify({ texto, historico: hist, telefone }),
-  });
-  const textoResp = await resp.text();
-  let dados = {};
-  try { dados = JSON.parse(textoResp); } catch (e) { dados = { ok: false, erro: textoResp.slice(0, 200) }; }
-  if (!resp.ok || dados.ok === false) {
-    throw new Error("Lavinia: " + (dados.erro || resp.status));
+  let ultimoErro = "sem tentativa";
+  for (let i = 0; i < ESPERAS.length; i++) {
+    if (ESPERAS[i]) await new Promise((r) => setTimeout(r, ESPERAS[i]));
+    let resp;
+    try {
+      resp = await fetch(SUPABASE_URL + "/functions/v1/atendimento/mensagem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", apikey: CHAVE },
+        body: JSON.stringify({ texto, historico: hist, telefone }),
+        signal: AbortSignal.timeout(25000),
+      });
+    } catch (e) {
+      ultimoErro = "rede: " + String(e?.message || e);
+      console.log("tentativa", i + 1, "falhou -", ultimoErro);
+      continue;
+    }
+    const textoResp = await resp.text();
+    let dados = {};
+    try { dados = JSON.parse(textoResp); } catch (e) { dados = { ok: false, erro: textoResp.slice(0, 200) }; }
+    if (resp.ok && dados.ok !== false) {
+      if (i > 0) console.log("deu certo na tentativa", i + 1);
+      return dados;
+    }
+    ultimoErro = "Lavinia: " + (dados.erro || resp.status);
+    console.log("tentativa", i + 1, "falhou -", ultimoErro);
   }
-  return dados;
+  throw new Error(ultimoErro);
 }
 
 function esperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -141,8 +161,17 @@ async function tratar(m) {
     dados = await chamarLavinia(telefone, limpo);
   } catch (e) {
     console.log("erro na Lavinia:", e.message);
+    /* Falhou de verdade depois das tentativas. Em vez de "tive um
+       probleminha" (que esfria a venda), mantem a conversa viva e ganha
+       tempo para a equipe assumir. */
     await esperar(1500);
-    await sock.sendMessage(jid, { text: "Oi! Tive um probleminha aqui agora. Pode me chamar de novo em instantes?" });
+    try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
+    await esperar(2200);
+    await sock.sendMessage(jid, { text: "Deixa eu confirmar isso com a equipe e ja te respondo, tudo bem?" });
+    try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
+    await esperar(1800);
+    await sock.sendMessage(jid, { text: "Enquanto isso, me conta: qual e o modelo e o ano do seu carro?" });
+    estado.erros++;
     return;
   }
 
