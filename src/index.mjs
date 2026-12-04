@@ -1,7 +1,6 @@
 // Ponte WhatsApp <-> Lavinia (QR Code)
 // Roda 24h no Railway. Recebe a mensagem do cliente, chama a Lavinia no Supabase
 // e devolve a resposta pelo mesmo WhatsApp, respeitando o tempo de "digitando".
-// Envia tambem a FILA (agendamento, lembretes, Google, reengajamento, alerta).
 import * as Baileys from "@whiskeysockets/baileys";
 
 const makeWASocket = Baileys.makeWASocket || Baileys.default?.makeWASocket;
@@ -52,6 +51,22 @@ function repetida(id) {
   if (jaVi.has(id)) return true;
   jaVi.set(id, agora);
   return false;
+}
+
+/* Fila por contato: quando o cliente manda duas mensagens seguidas
+   ("Obedes" e "Fox 2020"), a ponte respondia as duas ao mesmo tempo e a
+   segunda nao via a resposta da primeira — repetia a pergunta do veiculo. */
+const emAndamento = new Map();
+function porContato(chave, tarefa) {
+  const anterior = emAndamento.get(chave) || Promise.resolve();
+  const proxima = anterior.then(tarefa, tarefa).catch((e) => {
+    console.log("erro na fila do contato:", String((e && e.message) || e));
+  });
+  emAndamento.set(chave, proxima);
+  proxima.finally(() => {
+    if (emAndamento.get(chave) === proxima) emAndamento.delete(chave);
+  });
+  return proxima;
 }
 
 // ---------- fala com a Lavinia ----------
@@ -220,10 +235,16 @@ async function tratar(m) {
     console.log("SEM TELEFONE de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
     return;
   }
-  estado.ultimaMensagem = new Date().toISOString();
-  guardarHistorico(telefone, "cliente", limpo);
-  console.log("recebi de", telefone, ":", limpo.slice(0, 80));
 
+  await porContato(telefone, async () => {
+    estado.ultimaMensagem = new Date().toISOString();
+    guardarHistorico(telefone, "cliente", limpo);
+    console.log("recebi de", telefone, ":", limpo.slice(0, 80));
+    await responder(jid, telefone, limpo);
+  });
+}
+
+async function responder(jid, telefone, limpo) {
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
 
   let dados;
