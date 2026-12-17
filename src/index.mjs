@@ -26,12 +26,13 @@ const LOG = pino({ level: "info" });
 
 const estado = {
   conectado: false, numero: null, desde: null, ultimaMensagem: null,
-  erros: 0, respostas: 0, proativas: 0, repetidas: 0,
+  erros: 0, respostas: 0, proativas: 0, repetidas: 0, resgates: 0,
 };
 let sock = null;
 let qrAtual = null;
 
 // ---------- historico em memoria por contato (ultimas 20 falas) ----------
+const nomesZap = new Map(); // telefone -> nome do perfil do WhatsApp
 const historico = new Map();
 function guardarHistorico(telefone, de, texto) {
   const lista = historico.get(telefone) || [];
@@ -64,6 +65,14 @@ function confirmar(id) {
   if (v) v.confirmada = true;
   else jaVi.set(id, { t: Date.now(), confirmada: true });
 }
+/* Solta o id quando a mensagem NAO foi respondida, para que uma reentrega
+   do WhatsApp consiga processar. Sem isso o id ficava preso e a mensagem
+   se perdia para sempre (caso da Elisangela, 16/12 as 17:43). */
+function soltar(id) {
+  if (!id) return;
+  const v = jaVi.get(id);
+  if (v && !v.confirmada) jaVi.delete(id);
+}
 
 /* Fila por contato: quando o cliente manda duas mensagens seguidas
    ("Obedes" e "Fox 2020"), a ponte respondia as duas ao mesmo tempo e a
@@ -86,6 +95,7 @@ const ESPERAS = [0, 1200, 2500, 4000];
 
 async function chamarLavinia(telefone, texto) {
   const hist = (historico.get(telefone) || []).slice(-10);
+  const nomeCliente = nomesZap.get(telefone) || "";
   let ultimoErro = "sem tentativa";
   for (let i = 0; i < ESPERAS.length; i++) {
     if (ESPERAS[i]) await new Promise((r) => setTimeout(r, ESPERAS[i]));
@@ -94,7 +104,7 @@ async function chamarLavinia(telefone, texto) {
       resp = await fetch(SUPABASE_URL + "/functions/v1/atendimento/mensagem", {
         method: "POST",
         headers: { "Content-Type": "application/json", apikey: CHAVE },
-        body: JSON.stringify({ texto, historico: hist, telefone }),
+        body: JSON.stringify({ texto, historico: hist, telefone, nome_cliente: nomeCliente }),
         signal: AbortSignal.timeout(25000),
       });
     } catch (e) {
@@ -252,12 +262,15 @@ function telefoneDe(m, jid) {
 
 async function tratar(m) {
   const jid = m.key?.remoteJid || "";
+  // nome do perfil do WhatsApp de quem escreveu (vem no proprio evento)
+  const nomeZap = String(m.pushName || "").trim().slice(0, 60);
   if (!jid || jid.endsWith("@g.us")) return;
   if (jid === "status@broadcast") return;
   if (m.key?.fromMe) return;
   if (repetida(m.key?.id)) {
     estado.repetidas = (estado.repetidas || 0) + 1;
-    console.log("mensagem repetida ignorada:", m.key?.id);
+    const quem = telefoneDe(m, jid) || jid;
+    console.log("mensagem repetida ignorada:", m.key?.id, "| de:", quem);
     return;
   }
   const texto =
@@ -279,9 +292,19 @@ async function tratar(m) {
       (m.message?.stickerMessage && "figurinha") ||
       (m.message?.documentMessage && "documento") ||
       "";
+    /* Mensagem sem texto e sem midia conhecida (evento de protocolo, sync).
+       Nao responde nada e SOLTA o id, senao a mensagem real com o mesmo id
+       seria descartada como repetida mais tarde. Foi o que engoliu a
+       Elisangela em 16/12 as 17:43. */
+    if (!tipo) {
+      console.log("mensagem sem texto e sem midia, id liberado:", m.key?.id);
+      soltar(m.key?.id);
+      return;
+    }
     const telefoneMidia = telefoneDe(m, jid);
     if (telefoneMidia) {
-      console.log("midia sem texto de", telefoneMidia, "tipo:", tipo || "desconhecido");
+      if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefoneMidia, nomeZap);
+      console.log("midia sem texto de", telefoneMidia, "tipo:", tipo);
       await porContato(telefoneMidia, async () => {
         estado.ultimaMensagem = new Date().toISOString();
         await responderMidia(jid, telefoneMidia, tipo);
@@ -289,6 +312,7 @@ async function tratar(m) {
       });
     } else {
       console.log("midia sem texto e sem telefone, de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
+      soltar(m.key?.id);
     }
     return;
   }
@@ -296,15 +320,19 @@ async function tratar(m) {
   const telefone = telefoneDe(m, jid);
   if (!telefone) {
     console.log("SEM TELEFONE de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
+    soltar(m.key?.id);
     return;
   }
+
+  if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefone, nomeZap);
 
   await porContato(telefone, async () => {
     estado.ultimaMensagem = new Date().toISOString();
     guardarHistorico(telefone, "cliente", limpo);
-    console.log("recebi de", telefone, ":", limpo.slice(0, 80));
+    console.log("recebi de", telefone, "(" + (nomeZap || "sem nome") + "):", limpo.slice(0, 70));
     const saiu = await responder(jid, telefone, limpo);
     if (saiu !== false) confirmar(m.key?.id);
+    else soltar(m.key?.id);
   });
 }
 
@@ -318,7 +346,9 @@ async function responderMidia(jid, telefone, tipo) {
     figurinha: "Oi! Rs, recebi sua figurinha. Me conta: voce quer avaliar algum veiculo?",
     documento: "Oi! Recebi seu documento, mas por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
   };
-  const frase = frases[tipo] || "Oi! Recebi sua mensagem, mas nao consegui entender. Pode me escrever?";
+  const nome = nomesZap.get(telefone) || "";
+  let frase = frases[tipo] || "Oi! Recebi sua mensagem, mas nao consegui entender. Pode me escrever?";
+  if (nome) frase = frase.replace("Oi!", "Oi, " + nome.split(" ")[0] + "!");
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
   await esperar(1200);
   try {
@@ -328,9 +358,10 @@ async function responderMidia(jid, telefone, tipo) {
   } catch (e) {
     estado.erros++;
     console.log("falha ao responder midia:", String((e && e.message) || e));
-    return;
+    return false;
   }
   try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
+  return true;
 }
 
 async function responder(jid, telefone, limpo) {
@@ -384,6 +415,43 @@ async function responder(jid, telefone, limpo) {
   if (textoFinal) registrarAtendimento(telefone, limpo, textoFinal, dados);
 
   interpretarConversa(telefone, limpo);
+  return true;
+}
+
+// ---------- resgate: cliente que escreveu e ficou sem resposta ----------
+/* A cada 2 minutos a ponte pergunta ao banco se alguma conversa terminou com
+   mensagem do cliente e sem resposta da IA. Se sim, responde agora. Isso fecha
+   qualquer furo que passe pelo caminho normal (evento perdido, dedup, queda). */
+const jaResgatado = new Map();
+async function resgatarSemResposta() {
+  try {
+    const r = await fetch(SUPABASE_URL + "/functions/v1/sem_resposta", {
+      headers: { apikey: CHAVE, "x-senha": SENHA_PAINEL },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    const lista = Array.isArray(d && d.clientes) ? d.clientes : [];
+    for (const item of lista) {
+      const fone = String(item.telefone || "").replace(/\D/g, "");
+      const texto = String(item.texto || "").trim();
+      if (fone.length < 10 || !texto) continue;
+      const chave = fone + "|" + String(item.quando || "");
+      const agora = Date.now();
+      for (const [k, t] of jaResgatado) if (agora - t > 3600000) jaResgatado.delete(k);
+      if (jaResgatado.has(chave)) continue;
+      jaResgatado.set(chave, agora);
+      const destino = (fone.length <= 11 ? "55" + fone : fone) + "@s.whatsapp.net";
+      if (item.nome && String(item.nome).length >= 2) nomesZap.set(fone, String(item.nome));
+      console.log("RESGATE: cliente", fone, "ficou sem resposta -", texto.slice(0, 55));
+      estado.resgates = (estado.resgates || 0) + 1;
+      await porContato(fone, async () => {
+        await responder(destino, fone, texto);
+      });
+    }
+  } catch (e) {
+    console.log("resgate falhou -", String((e && e.message) || e));
+  }
 }
 
 // ---------- fila de envio ----------
@@ -459,6 +527,10 @@ fs.mkdirSync(PASTA_AUTH, { recursive: true });
 
 setTimeout(() => { if (estado.conectado) buscarFila(); }, 15000);
 setInterval(() => { if (estado.conectado) buscarFila(); }, 30000);
+
+// resgate de cliente sem resposta: primeiro em 1 min, depois a cada 2 min
+setTimeout(() => { if (estado.conectado) resgatarSemResposta(); }, 60000);
+setInterval(() => { if (estado.conectado) resgatarSemResposta(); }, 120000);
 
 conectar().catch((e) => {
   LOG.error({ erro: String(e?.message || e) }, "nao consegui iniciar");
