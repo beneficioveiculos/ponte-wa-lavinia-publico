@@ -463,16 +463,20 @@ async function transcreverAudio(m) {
 }
 
 async function responderMidia(jid, telefone, tipo) {
+  /* Sem "Oi!" aqui: este recado cai no MEIO de uma conversa ja em andamento
+     (o cliente estava falando de um Fiesta e recebeu "Oi! Recebi sua foto...
+     me escreve o modelo e o ano"). Isso parecia comecar do zero e ainda pedia
+     de novo o que ele ja tinha dito. Agora o recado e neutro e nao pergunta
+     nada que a conversa ja respondeu. */
   const frases = {
-    audio: "Oi! Recebi seu audio aqui, mas nao consegui ouvir direitinho. Pode me escrever o que voce precisa?",
-    foto: "Oi! Recebi sua foto, mas nao consegui ver o que e. Me escreve aqui o modelo e o ano do seu veiculo?",
-    video: "Oi! Recebi seu video, mas nao consegui abrir por aqui. Me conta por escrito o que voce precisa?",
-    figurinha: "Oi! Rs, recebi sua figurinha. Me conta: voce quer avaliar algum veiculo?",
-    documento: "Oi! Recebi seu documento, mas por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
+    audio: "Nao consegui ouvir esse audio aqui, consegue me escrever o que voce precisa?",
+    foto: "Nao consegui abrir essa foto por aqui, me conta por escrito o que ela mostra?",
+    video: "Nao consegui abrir esse video por aqui, me conta por escrito o que voce precisa?",
+    figurinha: "Rs, essa figurinha eu nao consegui abrir. Me conta, como posso te ajudar?",
+    documento: "Por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
   };
-  const nome = nomesZap.get(telefone) || "";
-  let frase = frases[tipo] || "Oi! Recebi sua mensagem, mas nao consegui entender. Pode me escrever?";
-  if (nome) frase = frase.replace("Oi!", "Oi, " + nome.split(" ")[0] + "!");
+  const frase = frases[tipo] || "Nao consegui abrir o que voce mandou. Pode me escrever?";
+  console.log("recado de midia para", telefone, "tipo:", tipo);
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
   await esperar(1200);
   try {
