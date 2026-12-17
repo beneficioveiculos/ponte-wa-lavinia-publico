@@ -7,6 +7,7 @@ const makeWASocket = Baileys.makeWASocket || Baileys.default?.makeWASocket;
 const useMultiFileAuthState = Baileys.useMultiFileAuthState || Baileys.default?.useMultiFileAuthState;
 const DisconnectReason = Baileys.DisconnectReason || Baileys.default?.DisconnectReason;
 const fetchLatestBaileysVersion = Baileys.fetchLatestBaileysVersion || Baileys.default?.fetchLatestBaileysVersion;
+const downloadMediaMessage = Baileys.downloadMediaMessage || Baileys.default?.downloadMediaMessage;
 
 if (typeof makeWASocket !== "function") {
   console.error("Baileys nao carregou corretamente (makeWASocket ausente).");
