@@ -43,14 +43,26 @@ function guardarHistorico(telefone, de, texto) {
 /* O WhatsApp entrega o MESMO evento mais de uma vez (conexao instavel,
    reconexao, sync). Sem isso a Lavinia responde duas vezes a mesma coisa:
    foi o que aconteceu em 04/12 as 00:27, a mesma frase saiu 2x. */
+/* FURO 2 (corrigido): antes o id era gravado ANTES de responder. Se a
+   resposta falhasse (IA fora do ar), a reentrega do mesmo evento era jogada
+   fora como "repetida" e o cliente ficava sem resposta para sempre. Agora o id
+   so conta como repetido depois que a resposta saiu de verdade. */
 const jaVi = new Map();
 function repetida(id) {
   if (!id) return false;
   const agora = Date.now();
-  for (const [k, t] of jaVi) if (agora - t > 600000) jaVi.delete(k);
-  if (jaVi.has(id)) return true;
-  jaVi.set(id, agora);
+  for (const [k, v] of jaVi) if (agora - v.t > 600000) jaVi.delete(k);
+  const v = jaVi.get(id);
+  if (v && v.confirmada) return true;
+  if (v && agora - v.t < 90000) return true; // ainda sendo processada
+  jaVi.set(id, { t: agora, confirmada: false });
   return false;
+}
+function confirmar(id) {
+  if (!id) return;
+  const v = jaVi.get(id);
+  if (v) v.confirmada = true;
+  else jaVi.set(id, { t: Date.now(), confirmada: true });
 }
 
 /* Fila por contato: quando o cliente manda duas mensagens seguidas
@@ -101,6 +113,33 @@ async function chamarLavinia(telefone, texto) {
     console.log("tentativa", i + 1, "falhou -", ultimoErro);
   }
   throw new Error(ultimoErro);
+}
+
+/* Avisa o dono no WhatsApp quando a IA falha. Antes a falha era silenciosa. */
+const avisosRecentes = new Map();
+async function avisarDono(telefone, textoCliente, erro) {
+  try {
+    const agora = Date.now();
+    for (const [k, t] of avisosRecentes) if (agora - t > 1800000) avisosRecentes.delete(k);
+    if (avisosRecentes.has(telefone)) return; // 1 aviso por cliente a cada 30 min
+    avisosRecentes.set(telefone, agora);
+    const r = await fetch(SUPABASE_URL + "/functions/v1/atendimento/config", {
+      headers: { apikey: CHAVE },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return;
+    const corpo = await r.json();
+    const dono = String((corpo && corpo.config && corpo.config.telefone_dono) || "").replace(/\D/g, "");
+    if (dono.length < 10) return;
+    const destino = (dono.length <= 11 ? "55" + dono : dono) + "@s.whatsapp.net";
+    const msg = "ALERTA - falha na Lavinia\n\nCliente " + telefone + " ficou sem resposta automatica.\n" +
+      "Mensagem dele: \"" + String(textoCliente).slice(0, 160) + "\"\nErro: " + String(erro).slice(0, 100) +
+      "\n\nResponda esse cliente manualmente.";
+    await sock.sendMessage(destino, { text: msg });
+    console.log("avisei o dono sobre a falha com", telefone);
+  } catch (e) {
+    console.log("nao consegui avisar o dono:", String((e && e.message) || e));
+  }
 }
 
 async function registrarAtendimento(telefone, doCliente, daIa, dados) {
@@ -227,8 +266,32 @@ async function tratar(m) {
     m.message?.imageMessage?.caption ||
     m.message?.videoMessage?.caption ||
     "";
-  const limpo = String(texto).trim();
-  if (!limpo) return;
+  let limpo = String(texto).trim();
+
+  /* FURO 1 (corrigido): audio, foto sem legenda, figurinha e video chegam sem
+     texto. Antes a funcao dava return e o cliente ficava SEM RESPOSTA para
+     sempre. Agora a ponte responde pedindo o texto e registra o atendimento. */
+  if (!limpo) {
+    const tipo =
+      (m.message?.audioMessage && "audio") ||
+      (m.message?.imageMessage && "foto") ||
+      (m.message?.videoMessage && "video") ||
+      (m.message?.stickerMessage && "figurinha") ||
+      (m.message?.documentMessage && "documento") ||
+      "";
+    const telefoneMidia = telefoneDe(m, jid);
+    if (telefoneMidia) {
+      console.log("midia sem texto de", telefoneMidia, "tipo:", tipo || "desconhecido");
+      await porContato(telefoneMidia, async () => {
+        estado.ultimaMensagem = new Date().toISOString();
+        await responderMidia(jid, telefoneMidia, tipo);
+        confirmar(m.key?.id);
+      });
+    } else {
+      console.log("midia sem texto e sem telefone, de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
+    }
+    return;
+  }
 
   const telefone = telefoneDe(m, jid);
   if (!telefone) {
@@ -240,8 +303,34 @@ async function tratar(m) {
     estado.ultimaMensagem = new Date().toISOString();
     guardarHistorico(telefone, "cliente", limpo);
     console.log("recebi de", telefone, ":", limpo.slice(0, 80));
-    await responder(jid, telefone, limpo);
+    const saiu = await responder(jid, telefone, limpo);
+    if (saiu !== false) confirmar(m.key?.id);
   });
+}
+
+/* Responde quando o cliente manda audio, foto sem legenda ou figurinha.
+   Antes ficava sem resposta nenhuma. */
+async function responderMidia(jid, telefone, tipo) {
+  const frases = {
+    audio: "Oi! Recebi seu audio aqui, mas nao consegui ouvir direitinho. Pode me escrever o que voce precisa?",
+    foto: "Oi! Recebi sua foto, mas nao consegui ver o que e. Me escreve aqui o modelo e o ano do seu veiculo?",
+    video: "Oi! Recebi seu video, mas nao consegui abrir por aqui. Me conta por escrito o que voce precisa?",
+    figurinha: "Oi! Rs, recebi sua figurinha. Me conta: voce quer avaliar algum veiculo?",
+    documento: "Oi! Recebi seu documento, mas por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
+  };
+  const frase = frases[tipo] || "Oi! Recebi sua mensagem, mas nao consegui entender. Pode me escrever?";
+  try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
+  await esperar(1200);
+  try {
+    await sock.sendMessage(jid, { text: frase });
+    guardarHistorico(telefone, "ia", frase);
+    estado.respostas++;
+  } catch (e) {
+    estado.erros++;
+    console.log("falha ao responder midia:", String((e && e.message) || e));
+    return;
+  }
+  try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
 }
 
 async function responder(jid, telefone, limpo) {
@@ -252,15 +341,28 @@ async function responder(jid, telefone, limpo) {
     dados = await chamarLavinia(telefone, limpo);
   } catch (e) {
     console.log("erro na Lavinia:", e.message);
-    await esperar(1500);
-    try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
-    await esperar(2200);
-    await sock.sendMessage(jid, { text: "Deixa eu confirmar isso com a equipe e ja te respondo, tudo bem?" });
-    try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
-    await esperar(1800);
-    await sock.sendMessage(jid, { text: "Enquanto isso, me conta: qual e o modelo e o ano do seu carro?" });
     estado.erros++;
-    return;
+    /* FURO 3 (corrigido): a falha da IA nao registrava nada e ninguem sabia.
+       Agora registra o atendimento e avisa o dono pelo WhatsApp. */
+    try {
+      await sock.sendPresenceUpdate("composing", jid);
+    } catch (e2) {}
+    await esperar(1400);
+    let saiu = true;
+    try {
+      await sock.sendMessage(jid, {
+        text: "Opa, deu um probleminha aqui do meu lado. Pode me mandar sua mensagem de novo em instantes?",
+      });
+      guardarHistorico(telefone, "ia", "(falha tecnica)");
+      estado.respostas++;
+    } catch (e2) {
+      saiu = false;
+      console.log("nao consegui nem avisar o cliente:", String((e2 && e2.message) || e2));
+    }
+    try { await sock.sendPresenceUpdate("paused", jid); } catch (e2) {}
+    registrarAtendimento(telefone, limpo, "(falha tecnica: a IA nao respondeu)", {});
+    await avisarDono(telefone, limpo, String(e.message || e));
+    return saiu;
   }
 
   const partes = Array.isArray(dados.partes) && dados.partes.length ? dados.partes : [dados.resposta];
