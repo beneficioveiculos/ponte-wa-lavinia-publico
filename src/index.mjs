@@ -27,6 +27,7 @@ const LOG = pino({ level: "info" });
 const estado = {
   conectado: false, numero: null, desde: null, ultimaMensagem: null,
   erros: 0, respostas: 0, proativas: 0, repetidas: 0, resgates: 0,
+  juntadas: 0,
 };
 let sock = null;
 let qrAtual = null;
@@ -44,10 +45,6 @@ function guardarHistorico(telefone, de, texto) {
 /* O WhatsApp entrega o MESMO evento mais de uma vez (conexao instavel,
    reconexao, sync). Sem isso a Lavinia responde duas vezes a mesma coisa:
    foi o que aconteceu em 04/12 as 00:27, a mesma frase saiu 2x. */
-/* FURO 2 (corrigido): antes o id era gravado ANTES de responder. Se a
-   resposta falhasse (IA fora do ar), a reentrega do mesmo evento era jogada
-   fora como "repetida" e o cliente ficava sem resposta para sempre. Agora o id
-   so conta como repetido depois que a resposta saiu de verdade. */
 const jaVi = new Map();
 function repetida(id) {
   if (!id) return false;
@@ -74,9 +71,7 @@ function soltar(id) {
   if (v && !v.confirmada) jaVi.delete(id);
 }
 
-/* Fila por contato: quando o cliente manda duas mensagens seguidas
-   ("Obedes" e "Fox 2020"), a ponte respondia as duas ao mesmo tempo e a
-   segunda nao via a resposta da primeira — repetia a pergunta do veiculo. */
+/* Fila por contato: garante que uma resposta por vez por cliente. */
 const emAndamento = new Map();
 function porContato(chave, tarefa) {
   const anterior = emAndamento.get(chave) || Promise.resolve();
@@ -88,6 +83,69 @@ function porContato(chave, tarefa) {
     if (emAndamento.get(chave) === proxima) emAndamento.delete(chave);
   });
   return proxima;
+}
+
+// ---------- espera o cliente terminar de digitar ----------
+/* Dois casos quebravam:
+   1) o cliente manda "Oi" e logo depois "quero vender meu carro" — ela
+      respondia so o "Oi";
+   2) o cliente manda uma linha e JA COMECA a digitar a proxima — ela
+      respondia antes dele terminar e mandar.
+   Agora: espera JUNTAR_MS (8s) depois da ultima mensagem; se o WhatsApp
+   disser que ele esta digitando, segura ate JUNTAR_MAX_MS (30s); quando ele
+   para de digitar, responde 1,2s depois. */
+const JUNTAR_MS = Number(process.env.JUNTAR_MS || 8000);
+const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
+const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
+const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids }
+
+function juntarMensagem(telefone, jid, texto, idMensagem) {
+  let p = juntando.get(telefone);
+  if (!p) {
+    p = { textos: [], timer: null, desde: Date.now(), jid, ids: [] };
+    juntando.set(telefone, p);
+  }
+  if (texto) p.textos.push(texto);
+  if (idMensagem) p.ids.push(idMensagem);
+  p.jid = jid;
+  agendarJuntar(telefone);
+}
+
+function agendarJuntar(telefone) {
+  const p = juntando.get(telefone);
+  if (!p) return;
+  if (p.timer) clearTimeout(p.timer);
+  p.timer = setTimeout(() => soltarJuntar(telefone), JUNTAR_MS);
+}
+
+function soltarJuntar(telefone, forcar) {
+  const p = juntando.get(telefone);
+  if (!p) return;
+  const esperou = Date.now() - p.desde;
+  if (!forcar && digitandoAgora.has(telefone) && esperou < JUNTAR_MAX_MS) {
+    if (p.timer) clearTimeout(p.timer);
+    p.timer = setTimeout(() => soltarJuntar(telefone), 1500);
+    return;
+  }
+  if (p.timer) clearTimeout(p.timer);
+  juntando.delete(telefone);
+  const texto = p.textos.join(" ").replace(/\s+/g, " ").trim();
+  if (!texto) {
+    for (const id of p.ids) soltar(id);
+    return;
+  }
+  const ids = p.ids.slice();
+  if (ids.length > 1) estado.juntadas = (estado.juntadas || 0) + 1;
+  console.log("respondendo", telefone, "apos", Math.round(esperou / 1000) + "s,", ids.length, "mensagem(ns) juntada(s)");
+  porContato(telefone, async () => {
+    estado.ultimaMensagem = new Date().toISOString();
+    guardarHistorico(telefone, "cliente", texto);
+    const saiu = await responder(p.jid, telefone, texto);
+    for (const id of ids) {
+      if (saiu !== false) confirmar(id);
+      else soltar(id);
+    }
+  });
 }
 
 // ---------- fala com a Lavinia ----------
@@ -230,6 +288,29 @@ async function conectar() {
     }
   });
 
+  /* O WhatsApp avisa quando o contato esta digitando. Usamos isso para
+     segurar a resposta ate ele parar. */
+  sock.ev.on("presence.update", (u) => {
+    try {
+      const jid = u?.id || "";
+      const fone = String(jid).split("@")[0].split(":")[0].replace(/\D/g, "");
+      if (!fone || fone.length < 10) return;
+      const lista = u?.presences ? Object.values(u.presences) : [];
+      const alguemDigitando = lista.some((p) => p && (p.lastKnownPresence === "composing"));
+      if (alguemDigitando) {
+        digitandoAgora.add(fone);
+        if (juntando.has(fone)) agendarJuntar(fone);
+      } else {
+        digitandoAgora.delete(fone);
+        if (juntando.has(fone)) {
+          const p = juntando.get(fone);
+          if (p && p.timer) clearTimeout(p.timer);
+          if (p) p.timer = setTimeout(() => soltarJuntar(fone), 1200);
+        }
+      }
+    } catch (e) {}
+  });
+
   sock.ev.on("messages.upsert", async (ev) => {
     if (ev.type !== "notify") return;
     for (const m of ev.messages) {
@@ -262,7 +343,6 @@ function telefoneDe(m, jid) {
 
 async function tratar(m) {
   const jid = m.key?.remoteJid || "";
-  // nome do perfil do WhatsApp de quem escreveu (vem no proprio evento)
   const nomeZap = String(m.pushName || "").trim().slice(0, 60);
   if (!jid || jid.endsWith("@g.us")) return;
   if (jid === "status@broadcast") return;
@@ -281,9 +361,6 @@ async function tratar(m) {
     "";
   let limpo = String(texto).trim();
 
-  /* FURO 1 (corrigido): audio, foto sem legenda, figurinha e video chegam sem
-     texto. Antes a funcao dava return e o cliente ficava SEM RESPOSTA para
-     sempre. Agora a ponte responde pedindo o texto e registra o atendimento. */
   if (!limpo) {
     const tipo =
       (m.message?.audioMessage && "audio") ||
@@ -292,10 +369,6 @@ async function tratar(m) {
       (m.message?.stickerMessage && "figurinha") ||
       (m.message?.documentMessage && "documento") ||
       "";
-    /* Mensagem sem texto e sem midia conhecida (evento de protocolo, sync).
-       Nao responde nada e SOLTA o id, senao a mensagem real com o mesmo id
-       seria descartada como repetida mais tarde. Foi o que engoliu a
-       Elisangela em 16/12 as 17:43. */
     if (!tipo) {
       console.log("mensagem sem texto e sem midia, id liberado:", m.key?.id);
       soltar(m.key?.id);
@@ -303,7 +376,6 @@ async function tratar(m) {
     }
     const telefoneMidia = telefoneDe(m, jid);
     if (telefoneMidia) {
-      if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefoneMidia, nomeZap);
       console.log("midia sem texto de", telefoneMidia, "tipo:", tipo);
       await porContato(telefoneMidia, async () => {
         estado.ultimaMensagem = new Date().toISOString();
@@ -311,7 +383,7 @@ async function tratar(m) {
         confirmar(m.key?.id);
       });
     } else {
-      console.log("midia sem texto e sem telefone, de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
+      console.log("midia sem texto e sem telefone, de", jid);
       soltar(m.key?.id);
     }
     return;
@@ -326,18 +398,11 @@ async function tratar(m) {
 
   if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefone, nomeZap);
 
-  await porContato(telefone, async () => {
-    estado.ultimaMensagem = new Date().toISOString();
-    guardarHistorico(telefone, "cliente", limpo);
-    console.log("recebi de", telefone, "(" + (nomeZap || "sem nome") + "):", limpo.slice(0, 70));
-    const saiu = await responder(jid, telefone, limpo);
-    if (saiu !== false) confirmar(m.key?.id);
-    else soltar(m.key?.id);
-  });
+  try { await sock.presenceSubscribe(jid); } catch (e) {}
+  console.log("recebi de", telefone, "(" + (nomeZap || "sem nome") + "):", limpo.slice(0, 60));
+  juntarMensagem(telefone, jid, limpo, m.key?.id);
 }
 
-/* Responde quando o cliente manda audio, foto sem legenda ou figurinha.
-   Antes ficava sem resposta nenhuma. */
 async function responderMidia(jid, telefone, tipo) {
   const frases = {
     audio: "Oi! Recebi seu audio aqui, mas nao consegui ouvir direitinho. Pode me escrever o que voce precisa?",
@@ -373,11 +438,7 @@ async function responder(jid, telefone, limpo) {
   } catch (e) {
     console.log("erro na Lavinia:", e.message);
     estado.erros++;
-    /* FURO 3 (corrigido): a falha da IA nao registrava nada e ninguem sabia.
-       Agora registra o atendimento e avisa o dono pelo WhatsApp. */
-    try {
-      await sock.sendPresenceUpdate("composing", jid);
-    } catch (e2) {}
+    try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
     await esperar(1400);
     let saiu = true;
     try {
@@ -419,11 +480,9 @@ async function responder(jid, telefone, limpo) {
 }
 
 // ---------- resgate: cliente que escreveu e ficou sem resposta ----------
-/* A cada 2 minutos a ponte pergunta ao banco se alguma conversa terminou com
-   mensagem do cliente e sem resposta da IA. Se sim, responde agora. Isso fecha
-   qualquer furo que passe pelo caminho normal (evento perdido, dedup, queda). */
 const jaResgatado = new Map();
 async function resgatarSemResposta() {
+  if (!SENHA_PAINEL) return;
   try {
     const r = await fetch(SUPABASE_URL + "/functions/v1/sem_resposta", {
       headers: { apikey: CHAVE, "x-senha": SENHA_PAINEL },
@@ -463,7 +522,7 @@ async function marcarFila(id, erro) {
       body: JSON.stringify(erro ? { erro: erro } : {}),
       signal: AbortSignal.timeout(15000),
     });
-  } catch (e) { /* o proximo ciclo tenta de novo */ }
+  } catch (e) {}
 }
 
 async function buscarFila() {
@@ -528,7 +587,6 @@ fs.mkdirSync(PASTA_AUTH, { recursive: true });
 setTimeout(() => { if (estado.conectado) buscarFila(); }, 15000);
 setInterval(() => { if (estado.conectado) buscarFila(); }, 30000);
 
-// resgate de cliente sem resposta: primeiro em 1 min, depois a cada 2 min
 setTimeout(() => { if (estado.conectado) resgatarSemResposta(); }, 60000);
 setInterval(() => { if (estado.conectado) resgatarSemResposta(); }, 120000);
 
