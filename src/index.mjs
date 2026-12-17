@@ -42,9 +42,6 @@ function guardarHistorico(telefone, de, texto) {
   historico.set(telefone, lista);
 }
 
-/* O WhatsApp entrega o MESMO evento mais de uma vez (conexao instavel,
-   reconexao, sync). Sem isso a Lavinia responde duas vezes a mesma coisa:
-   foi o que aconteceu em 04/12 as 00:27, a mesma frase saiu 2x. */
 const jaVi = new Map();
 function repetida(id) {
   if (!id) return false;
@@ -63,15 +60,14 @@ function confirmar(id) {
   else jaVi.set(id, { t: Date.now(), confirmada: true });
 }
 /* Solta o id quando a mensagem NAO foi respondida, para que uma reentrega
-   do WhatsApp consiga processar. Sem isso o id ficava preso e a mensagem
-   se perdia para sempre (caso da Elisangela, 16/12 as 17:43). */
+   do WhatsApp consiga processar (caso da Elisangela, 16/12 as 17:43). */
 function soltar(id) {
   if (!id) return;
   const v = jaVi.get(id);
   if (v && !v.confirmada) jaVi.delete(id);
 }
 
-/* Fila por contato: garante que uma resposta por vez por cliente. */
+/* Fila por contato: uma resposta por vez por cliente. */
 const emAndamento = new Map();
 function porContato(chave, tarefa) {
   const anterior = emAndamento.get(chave) || Promise.resolve();
@@ -91,10 +87,10 @@ function porContato(chave, tarefa) {
       respondia so o "Oi";
    2) o cliente manda uma linha e JA COMECA a digitar a proxima — ela
       respondia antes dele terminar e mandar.
-   Agora: espera JUNTAR_MS (8s) depois da ultima mensagem; se o WhatsApp
+   Agora: espera JUNTAR_MS (5s) depois da ultima mensagem; se o WhatsApp
    disser que ele esta digitando, segura ate JUNTAR_MAX_MS (30s); quando ele
    para de digitar, responde 1,2s depois. */
-const JUNTAR_MS = Number(process.env.JUNTAR_MS || 8000);
+const JUNTAR_MS = Number(process.env.JUNTAR_MS || 5000);
 const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
 const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
 const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids }
@@ -183,13 +179,13 @@ async function chamarLavinia(telefone, texto) {
   throw new Error(ultimoErro);
 }
 
-/* Avisa o dono no WhatsApp quando a IA falha. Antes a falha era silenciosa. */
+/* Avisa o dono no WhatsApp quando a IA falha. */
 const avisosRecentes = new Map();
 async function avisarDono(telefone, textoCliente, erro) {
   try {
     const agora = Date.now();
     for (const [k, t] of avisosRecentes) if (agora - t > 1800000) avisosRecentes.delete(k);
-    if (avisosRecentes.has(telefone)) return; // 1 aviso por cliente a cada 30 min
+    if (avisosRecentes.has(telefone)) return;
     avisosRecentes.set(telefone, agora);
     const r = await fetch(SUPABASE_URL + "/functions/v1/atendimento/config", {
       headers: { apikey: CHAVE },
