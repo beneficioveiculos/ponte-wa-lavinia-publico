@@ -371,6 +371,17 @@ async function tratar(m) {
       return;
     }
     const telefoneMidia = telefoneDe(m, jid);
+    if (telefoneMidia && tipo === "audio") {
+      const transcrito = await transcreverAudio(m);
+      if (transcrito && transcrito.replace(/\[inaudivel\]/gi, "").trim().length >= 2) {
+        console.log("audio transcrito de", telefoneMidia, ":", transcrito.slice(0, 70));
+        if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefoneMidia, nomeZap);
+        try { await sock.presenceSubscribe(jid); } catch (e) {}
+        juntarMensagem(telefoneMidia, jid, transcrito, m.key?.id);
+        return;
+      }
+      console.log("audio nao transcrito de", telefoneMidia, "- cai no pedido por escrito");
+    }
     if (telefoneMidia) {
       console.log("midia sem texto de", telefoneMidia, "tipo:", tipo);
       await porContato(telefoneMidia, async () => {
@@ -397,6 +408,58 @@ async function tratar(m) {
   try { await sock.presenceSubscribe(jid); } catch (e) {}
   console.log("recebi de", telefone, "(" + (nomeZap || "sem nome") + "):", limpo.slice(0, 60));
   juntarMensagem(telefone, jid, limpo, m.key?.id);
+}
+
+/* AUDIO (ligado em 17/12, a pedido do dono).
+   Antes, audio caia no "me escreve por favor" — e cliente que manda audio
+   raramente gosta de digitar. Agora a ponte baixa o audio, manda para a
+   funcao /transcrever (mesma chave do Google que a Lavinia ja usa) e o texto
+   transcrito segue o caminho normal: entra na fila de 5s, vira historico e a
+   Lavinia responde como se o cliente tivesse escrito.
+   Se a transcricao falhar, cai no comportamento antigo (pede por escrito) —
+   o cliente nunca fica sem resposta. */
+async function transcreverAudio(m) {
+  try {
+    if (typeof downloadMediaMessage !== "function") {
+      console.log("audio: downloadMediaMessage indisponivel no Baileys");
+      return "";
+    }
+    const buf = await downloadMediaMessage(
+      { key: m.key, message: m.message },
+      "buffer",
+      {},
+      { logger: LOG, reuploadRequest: (msg) => sock.updateMediaMessage(msg) },
+    );
+    if (!buf || !buf.length) {
+      console.log("audio: download voltou vazio");
+      return "";
+    }
+    const segundos = Number(m.message?.audioMessage?.seconds || 0);
+    if (segundos > 180) {
+      console.log("audio: longo demais (" + segundos + "s), pedindo por escrito");
+      return "";
+    }
+    const mimetype = String(m.message?.audioMessage?.mimetype || "audio/ogg").split(";")[0];
+    const resp = await fetch(SUPABASE_URL + "/functions/v1/transcrever", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: CHAVE },
+      body: JSON.stringify({
+        audio: Buffer.from(buf).toString("base64"),
+        mimetype,
+        segundos,
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+    const dados = await resp.json().catch(() => ({}));
+    if (!resp.ok || !dados?.ok || !dados?.texto) {
+      console.log("audio: transcricao falhou -", String(dados?.erro || resp.status).slice(0, 160));
+      return "";
+    }
+    return String(dados.texto).replace(/\s+/g, " ").trim();
+  } catch (e) {
+    console.log("audio: erro ao transcrever -", String((e && e.message) || e));
+    return "";
+  }
 }
 
 async function responderMidia(jid, telefone, tipo) {
