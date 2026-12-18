@@ -589,8 +589,20 @@ async function marcarFila(id, erro) {
   } catch (e) {}
 }
 
+/* ESPACAMENTO (18/12, do sistema de referencia): no maximo UMA mensagem
+   proativa a cada 60 segundos. Sem isso, quando a fila tem 8 resgates
+   vencidos ao mesmo tempo, a ponte dispara 8 em seguida e o WhatsApp
+   entende como disparo em massa. */
+let ultimaProativa = 0;
+const ESPACO_PROATIVA_MS = 60000;
+
 async function buscarFila() {
   if (!SENHA_PAINEL) return;
+  if (Date.now() - ultimaProativa < ESPACO_PROATIVA_MS) {
+    const faltam = Math.ceil((ESPACO_PROATIVA_MS - (Date.now() - ultimaProativa)) / 1000);
+    console.log("fila: aguardando espacamento de 60s (" + faltam + "s)");
+    return;
+  }
   try {
     const r = await fetch(SUPABASE_URL + "/functions/v1/admin/fila", {
       headers: { apikey: CHAVE, "x-senha": SENHA_PAINEL },
@@ -611,7 +623,9 @@ async function buscarFila() {
         try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
         await marcarFila(item.id, null);
         estado.proativas = (estado.proativas || 0) + 1;
+        ultimaProativa = Date.now();
         console.log("fila: enviei", item.motivo, "para", fone);
+        break;   // uma por vez: a proxima espera 60s
       } catch (e) {
         const erro = String((e && e.message) || e).slice(0, 200);
         console.log("fila: falhou", item.motivo, "para", fone, "-", erro);
