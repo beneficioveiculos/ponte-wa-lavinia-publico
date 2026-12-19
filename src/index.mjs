@@ -93,6 +93,13 @@ function porContato(chave, tarefa) {
    para de digitar, responde 1,2s depois. */
 const JUNTAR_MS = Number(process.env.JUNTAR_MS || 5000);
 const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
+/* O WhatsApp novo manda a presenca ("digitando") com o ID interno do
+   contato ("<numero>@lid"), nao com o telefone. Sem traduzir, o "digitando"
+   nunca encontrava o contato em `juntando` — foi o que fez a Lavinia
+   responder em 5s mesmo com o cliente digitando (medido nos logs em 19/12).
+   A traducao e aprendida toda vez que chega mensagem, porque a mensagem
+   sempre traz o telefone certo em remoteJidAlt. */
+const lidParaTelefone = new Map();  // "1234567890@lid" -> "5528999..."
 const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
 const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids }
 
@@ -289,12 +296,32 @@ async function conectar() {
      segurar a resposta ate ele parar. */
   sock.ev.on("presence.update", (u) => {
     try {
-      const jid = u?.id || "";
-      const fone = String(jid).split("@")[0].split(":")[0].replace(/\D/g, "");
+      const jid = String(u?.id || "");
+      /* o evento costuma vir como "<numero>@lid": traduz para o telefone
+         que a conversa usa. Se nao houver traducao ainda, tenta os dois. */
+      let fone = lidParaTelefone.get(jid) || "";
+      /* 2o caminho: casa pelo proprio identificador guardado na conversa.
+         Funciona mesmo quando a presenca chega antes de qualquer mensagem
+         deste contato (cliente digitando pela primeira vez). */
+      if (!fone) {
+        for (const [tel, pend] of juntando) {
+          if (pend && pend.jid === jid) { fone = tel; break; }
+        }
+      }
+      /* 3o caminho: o proprio numero do evento (formato antigo, sem LID) */
+      if (!fone) {
+        const bruto = jid.split("@")[0].split(":")[0].replace(/\D/g, "");
+        if (bruto.length >= 10 && bruto.length <= 13 && (juntando.has(bruto) || jid.endsWith("@s.whatsapp.net"))) {
+          fone = bruto;
+        }
+      }
       if (!fone || fone.length < 10) return;
       const lista = u?.presences ? Object.values(u.presences) : [];
       const alguemDigitando = lista.some((p) => p && (p.lastKnownPresence === "composing"));
       if (alguemDigitando) {
+        if (!digitandoAgora.has(fone)) {
+          console.log("cliente digitando:", fone, "- segurando a resposta");
+        }
         digitandoAgora.add(fone);
         if (juntando.has(fone)) agendarJuntar(fone);
       } else {
@@ -405,6 +432,15 @@ async function tratar(m) {
   }
 
   if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefone, nomeZap);
+
+  /* guarda a traducao do ID interno para o telefone, para a presenca achar */
+  try {
+    const lid = String(m.key?.remoteJid || "");
+    if (lid.endsWith("@lid")) lidParaTelefone.set(lid, telefone);
+    const alt = String(m.key?.remoteJidAlt || "");
+    if (alt.endsWith("@lid")) lidParaTelefone.set(alt, telefone);
+    if (m.key?.senderLid) lidParaTelefone.set(String(m.key.senderLid), telefone);
+  } catch (e) {}
 
   try { await sock.presenceSubscribe(jid); } catch (e) {}
   console.log("recebi de", telefone, "(" + (nomeZap || "sem nome") + "):", limpo.slice(0, 60));
