@@ -101,15 +101,20 @@ const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
    sempre traz o telefone certo em remoteJidAlt. */
 const lidParaTelefone = new Map();  // "1234567890@lid" -> "5528999..."
 const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
-const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids }
+const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids, midias }
 
-function juntarMensagem(telefone, jid, texto, idMensagem) {
+function juntarMensagem(telefone, jid, texto, idMensagem, tipoMidia) {
   let p = juntando.get(telefone);
   if (!p) {
-    p = { textos: [], timer: null, desde: Date.now(), jid, ids: [] };
+    p = { textos: [], timer: null, desde: Date.now(), jid, ids: [], midias: [] };
     juntando.set(telefone, p);
   }
   if (texto) p.textos.push(texto);
+  /* MIDIA (20/12, caso Roney): antes a foto NAO passava por aqui — ia direto
+     para a fila do contato. O cliente mandou 8 fotos e recebeu 8 mensagens
+     iguais, e a mensagem de texto dele ficou presa atras. Agora a midia
+     junta como o texto: 5 s de espera e UM recado so. */
+  if (tipoMidia) p.midias.push(tipoMidia);
   if (idMensagem) p.ids.push(idMensagem);
   p.jid = jid;
   agendarJuntar(telefone);
@@ -134,6 +139,19 @@ function soltarJuntar(telefone, forcar) {
   if (p.timer) clearTimeout(p.timer);
   juntando.delete(telefone);
   const texto = p.textos.join(" ").replace(/\s+/g, " ").trim();
+  /* so midia, sem texto: UM recado sobre o que ele mandou, por mais fotos
+     que sejam (era 1 recado por foto). */
+  if (!texto && p.midias && p.midias.length) {
+    const tipo = p.midias[p.midias.length - 1];
+    const quantas = p.midias.length;
+    console.log("midia juntada de", telefone, "-", quantas, "arquivo(s), tipo:", tipo);
+    porContato(telefone, async () => {
+      estado.ultimaMensagem = new Date().toISOString();
+      await responderMidia(p.jid, telefone, tipo);
+      for (const id of p.ids) confirmar(id);
+    });
+    return;
+  }
   if (!texto) {
     for (const id of p.ids) soltar(id);
     return;
@@ -412,11 +430,8 @@ async function tratar(m) {
     }
     if (telefoneMidia) {
       console.log("midia sem texto de", telefoneMidia, "tipo:", tipo);
-      await porContato(telefoneMidia, async () => {
-        estado.ultimaMensagem = new Date().toISOString();
-        await responderMidia(jid, telefoneMidia, tipo);
-        confirmar(m.key?.id);
-      });
+      /* vai para o acumulador, nao para a fila: varias fotos = um recado */
+      juntarMensagem(telefoneMidia, jid, "", m.key?.id, tipo);
     } else {
       console.log("midia sem texto e sem telefone, de", jid);
       soltar(m.key?.id);
@@ -501,18 +516,21 @@ async function transcreverAudio(m) {
 
 async function responderMidia(jid, telefone, tipo) {
   /* Sem "Oi!" aqui: este recado cai no MEIO de uma conversa ja em andamento
-     (o cliente estava falando de um Fiesta e recebeu "Oi! Recebi sua foto...
-     me escreve o modelo e o ano"). Isso parecia comecar do zero e ainda pedia
-     de novo o que ele ja tinha dito. Agora o recado e neutro e nao pergunta
-     nada que a conversa ja respondeu. */
+     e cumprimentar parecia comecar do zero.
+
+     FOTO (20/12, pedido do dono): antes ela dizia "Nao consegui abrir essa
+     foto por aqui", o que soa a defeito e ainda dava a entender que a loja
+     deveria ver a imagem. A loja NAO faz avaliacao por foto. A resposta
+     certa diz exatamente isso, com naturalidade e puxando para a avaliacao
+     presencial — o cliente TRAZ o carro. */
   const frases = {
     audio: "Nao consegui ouvir esse audio aqui, consegue me escrever o que voce precisa?",
-    foto: "Nao consegui abrir essa foto por aqui, me conta por escrito o que ela mostra?",
-    video: "Nao consegui abrir esse video por aqui, me conta por escrito o que voce precisa?",
+    foto: "A gente nao faz avaliacao por foto, viu? A avaliacao e presencial: voce traz o carro aqui na loja e a gente olha tudo junto, em uns 20 minutinhos. Quer que eu ja deixe um horario pra voce?",
+    video: "A gente nao avalia por video, viu? A avaliacao e presencial: voce traz o carro aqui na loja, em uns 20 minutinhos. Quer que eu ja deixe um horario?",
     figurinha: "Rs, essa figurinha eu nao consegui abrir. Me conta, como posso te ajudar?",
     documento: "Por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
   };
-  const frase = frases[tipo] || "Nao consegui abrir o que voce mandou. Pode me escrever?";
+  const frase = frases[tipo] || "Me conta por escrito o que voce precisa?";
   console.log("recado de midia para", telefone, "tipo:", tipo);
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
   await esperar(1200);
