@@ -42,6 +42,9 @@ const estado = {
   conectado: false, numero: null, desde: null, ultimaMensagem: null,
   erros: 0, respostas: 0, proativas: 0, repetidas: 0, resgates: 0,
   juntadas: 0, naoRespondidas: 0,
+  /* AUDIO (24/12): o que aconteceu com o ultimo audio recebido.
+     Prova do caminho download -> /transcrever sem precisar do log. */
+  ultimoAudio: null,
 };
 let sock = null;
 let qrAtual = null;
@@ -90,6 +93,42 @@ function porContato(telefone, tarefa) {
   return nova;
 }
 
+/* MEDIDOR DA MIDIA (24/12). O Baileys baixa o audio da Meta por dentro e nao
+   devolve o status HTTP. Para PROVAR o que a Meta respondeu, envolvemos o
+   fetch global so durante o download e guardamos o status das URLs da Meta.
+   Nada muda no comportamento: o pedido e repassado como sempre, e o fetch
+   volta ao normal no fim (contador, porque dois audios podem coincidir). */
+let fetchOriginal = null;
+let medidoresAtivos = 0;
+const ultimoStatusMidia = [];
+function ligarMedidorMidia() {
+  if (medidoresAtivos++ === 0) {
+    fetchOriginal = globalThis.fetch;
+    globalThis.fetch = async function (entrada, init) {
+      const r = await fetchOriginal(entrada, init);
+      try {
+        const u = String((entrada && entrada.url) || entrada || "");
+        if (u.includes("whatsapp.net")) {
+          ultimoStatusMidia.push({
+            host: new URL(u).host,
+            status: r.status,
+            content_length: r.headers.get("content-length") || "",
+            em: new Date().toISOString(),
+          });
+          while (ultimoStatusMidia.length > 6) ultimoStatusMidia.shift();
+        }
+      } catch (e) { /* medidor nunca atrapalha o download */ }
+      return r;
+    };
+  }
+}
+function desligarMedidorMidia() {
+  if (medidoresAtivos > 0 && --medidoresAtivos === 0 && fetchOriginal) {
+    globalThis.fetch = fetchOriginal;
+    fetchOriginal = null;
+  }
+}
+
 /* Junta mensagens picadas: o cliente escreve "oi" / "queria saber" / "do gol"
    em tres mensagens. Sem isso ela respondia o "oi" sozinho. */
 const JUNTAR_MS = Number(process.env.JUNTAR_MS || 5000);
@@ -102,6 +141,7 @@ const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
    sempre traz o telefone certo em remoteJidAlt. */
 const lidParaTelefone = new Map();  // "1234567890@lid" -> "5528999..."
 const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
+const ultimaFraseMidia = new Map(); // telefone -> { texto, quando } (24/12: nao repetir)
 const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids, midias }
 
 function juntarMensagem(telefone, jid, texto, idMensagem, tipoMidia) {
@@ -438,15 +478,22 @@ async function tratar(m) {
     }
     const telefoneMidia = telefoneDe(m, jid);
     if (telefoneMidia && tipo === "audio") {
-      const transcrito = await transcreverAudio(m);
-      if (transcrito && transcrito.replace(/\[inaudivel\]/gi, "").trim().length >= 2) {
+      const r = await transcreverAudio(m);
+      const transcrito = String(r.texto || "").replace(/\[inaudivel\]/gi, "").trim();
+      if (transcrito.length >= 2) {
         console.log("audio transcrito de", telefoneMidia, ":", transcrito.slice(0, 70));
         if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefoneMidia, nomeZap);
         try { await sock.presenceSubscribe(jid); } catch (e) {}
-        juntarMensagem(telefoneMidia, jid, transcrito, m.key?.id);
+        juntarMensagem(telefoneMidia, jid, r.texto, m.key?.id);
         return;
       }
-      console.log("audio nao transcrito de", telefoneMidia, "- cai no pedido por escrito");
+      /* TRANSCRICAO FALHOU: o audio NAO pode desaparecer do historico.
+         Antes ele so caia no "me escreve por favor" — o cliente ficava sem
+         registro no banco e sem aparecer no painel. Agora a mensagem entra em
+         `mensagens` com o marcador, antes do recado por escrito. */
+      console.log("audio nao transcrito de", telefoneMidia, "- gravando", MARCADOR_AUDIO);
+      await registrarAtendimento(telefoneMidia, MARCADOR_AUDIO, "", {});
+      try { await sock.presenceSubscribe(jid); } catch (e) {}
     }
     if (telefoneMidia) {
       console.log("midia sem texto de", telefoneMidia, "tipo:", tipo);
@@ -488,30 +535,98 @@ async function tratar(m) {
    funcao /transcrever (mesma chave do Google que a Lavinia ja usa) e o texto
    transcrito segue o caminho normal: entra na fila de 5s, vira historico e a
    Lavinia responde como se o cliente tivesse escrito. */
+const MARCADOR_AUDIO = "[AUDIO NAO TRANSCRITO]";
+
+/* AUDIO (ligado em 17/12, consertado em 24/12).
+   Antes, audio caia no "me escreve por favor" — e cliente que manda audio
+   raramente gosta de digitar.
+
+   DEFEITO DE 23/12 (corrigido aqui): a ponte passou a mandar o base64 no campo
+   `audio_base64`, mas a funcao le `audio`. Resultado: 400 "Audio vazio." em
+   TODO audio, com o download funcionando. O nome do campo e um contrato:
+   quando ele muda e nao ha teste, morre calado.
+
+   Devolve SEMPRE {texto, download, status_midia, bytes, mimetype, segundos,
+   status, erro}. Nunca lanca. */
 async function transcreverAudio(m) {
+  const audio = m.message?.audioMessage || {};
+  const segundos = Number(audio.seconds || 0);
+  const mimetype = String(audio.mimetype || "audio/ogg").split(";")[0].trim() || "audio/ogg";
+  const info = {
+    texto: "", download: "nao tentado", status_midia: 0, bytes: 0,
+    mimetype, segundos, status: 0, erro: "",
+  };
+  const fechar = () => {
+    estado.ultimoAudio = { ...info, em: new Date().toISOString() };
+    console.log(
+      "AUDIO download=" + info.download + " status_midia=" + (info.status_midia || "-") +
+      " bytes=" + info.bytes + " mimetype=" + info.mimetype + " segundos=" + info.segundos +
+      " transcrever=" + (info.status || "-") + (info.texto ? " ok" : " FALHOU: " + info.erro),
+    );
+    return info;
+  };
+
   try {
-    const buffer = await downloadMediaMessage(m, "buffer", {}, { logger: pino({ level: "silent" }) });
-    if (!buffer) return "";
-    const b64 = Buffer.from(buffer).toString("base64");
+    if (typeof downloadMediaMessage !== "function") {
+      info.download = "indisponivel";
+      info.erro = "downloadMediaMessage ausente no Baileys";
+      return fechar();
+    }
+    let buf;
+    const antes = ultimoStatusMidia.length;
+    ligarMedidorMidia();
+    try {
+      buf = await downloadMediaMessage(
+        { key: m.key, message: m.message },
+        "buffer",
+        {},
+        { logger: LOG, reuploadRequest: (msg) => sock.updateMediaMessage(msg) },
+      );
+    } catch (e) {
+      info.download = "falhou";
+      info.erro = "download: " + String((e && e.message) || e).slice(0, 160);
+    } finally {
+      desligarMedidorMidia();
+    }
+    const visto = ultimoStatusMidia.slice(antes).filter((x) => x.status);
+    if (visto.length) info.status_midia = Number(visto[visto.length - 1].status) || 0;
+
+    info.bytes = buf && buf.length ? buf.length : 0;
+    if (info.download !== "falhou") info.download = info.bytes ? "200" : "vazio";
+    /* DOWNLOAD FALHOU OU VAZIO: NAO chama /transcrever. Era isso que produzia
+       o 400 "Audio vazio." de um lado e a chamada inutil do outro. */
+    if (info.download !== "200") {
+      if (!info.erro) info.erro = "download voltou vazio";
+      return fechar();
+    }
+    // audio longo nao vale transcrever: custa e o cliente nao repete tudo
+    if (segundos > 180) {
+      info.erro = "longo demais (" + segundos + "s)";
+      return fechar();
+    }
+    const b64 = Buffer.from(buf).toString("base64");
     const resp = await fetch(SUPABASE_URL + "/functions/v1/transcrever", {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: CHAVE },
       body: JSON.stringify({
-        audio_base64: b64,
-        mimetype: m.message?.audioMessage?.mimetype || "audio/ogg",
-        segundos: Number(m.message?.audioMessage?.seconds || 0),
+        audio: b64,   // CONTRATO da funcao transcrever: campo `audio`
+        mimetype,     // sem "; codecs=opus"
+        segundos,
       }),
       signal: AbortSignal.timeout(60000),
     });
+    info.status = resp.status;
     const dados = await resp.json().catch(() => ({}));
     if (!resp.ok || !dados?.ok || !dados?.texto) {
-      console.log("audio: transcricao falhou -", String(dados?.erro || resp.status).slice(0, 160));
-      return "";
+      info.erro = "transcrever " + resp.status + ": " + String(dados?.erro || "sem texto").slice(0, 140);
+      return fechar();
     }
-    return String(dados.texto).replace(/\s+/g, " ").trim();
+    info.texto = String(dados.texto).replace(/\s+/g, " ").trim();
+    return fechar();
   } catch (e) {
-    console.log("audio: erro ao transcrever -", String((e && e.message) || e));
-    return "";
+    info.erro = String((e && e.message) || e).slice(0, 160);
+    desligarMedidorMidia();
+    return fechar();
   }
 }
 
@@ -532,6 +647,25 @@ async function responderMidia(jid, telefone, tipo) {
     documento: "Por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
   };
   const frase = frases[tipo] || "Me conta por escrito o que voce precisa?";
+
+  /* (24/12) O mesmo recado saia a cada audio: a cliente de 24/12 recebeu a
+     frase de audio 3 vezes em 2 minutos, uma por audio. Agora a frase de midia
+     sai no maximo 1x por audio, nunca igual a ultima mensagem enviada e no
+     maximo 1x a cada 30 min por cliente. */
+  const normal = (s) => String(s || "").toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ").trim();
+  const ultimaFala = (historico.get(telefone) || []).slice(-1)[0];
+  const jaEraIgual = !!(ultimaFala && ultimaFala.de === "ia" &&
+    normal(ultimaFala.texto) === normal(frase));
+  const anterior = ultimaFraseMidia.get(telefone);
+  const repetidaHaPouco = !!(anterior && normal(anterior.texto) === normal(frase) &&
+    Date.now() - anterior.quando < 30 * 60000);
+  if (jaEraIgual || repetidaHaPouco) {
+    console.log("frase de midia segurada (ja enviada) para", telefone, "tipo:", tipo);
+    return "segurada";
+  }
+  ultimaFraseMidia.set(telefone, { texto: frase, quando: Date.now() });
   console.log("recado de midia para", telefone, "tipo:", tipo);
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
   await esperar(1200);
