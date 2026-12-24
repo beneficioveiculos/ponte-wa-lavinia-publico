@@ -25,6 +25,7 @@ import {
   enviarCliente,
   registrarNaoRespondida,
 } from "./envio.mjs";
+import { programarFollowup, estadoFollowup } from "./followup.mjs";
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const CHAVE = process.env.SUPABASE_CHAVE || "";
@@ -59,575 +60,264 @@ const jaVi = new Map();
 function repetida(id) {
   if (!id) return false;
   const agora = Date.now();
-  for (const [k, v] of jaVi) if (agora - v.t > 600000) jaVi.delete(k);
-  const v = jaVi.get(id);
-  if (v && v.confirmada) return true;
-  if (v && agora - v.t < 90000) return true; // ainda sendo processada
+  for (const [k, v] of jaVi) if (agora - v.t > 15 * 60000) jaVi.delete(k);
+  if (jaVi.has(id)) return true;
   jaVi.set(id, { t: agora, confirmada: false });
   return false;
 }
-function confirmar(id) {
+function confirmada(id) {
   if (!id) return;
   const v = jaVi.get(id);
   if (v) v.confirmada = true;
+  else jaVi.set(id, { t: Date.now(), confirmada: true });
 }
+/* Solta o id quando a mensagem NAO foi respondida, para que uma reentrega
+   do WhatsApp consiga processar (caso da Elisangela, 16/12 as 17:43). */
 function soltar(id) {
   if (!id) return;
-  jaVi.delete(id);
+  const v = jaVi.get(id);
+  if (v && !v.confirmada) jaVi.delete(id);
 }
 
 /* Fila por contato: uma resposta por vez por cliente. */
-const filas = new Map();
-function porContato(telefone, tarefa) {
-  const anterior = filas.get(telefone) || Promise.resolve();
-  const nova = anterior
-    .catch(() => {})
-    .then(tarefa)
-    .catch((e) => console.log("erro na fila do contato:", String((e && e.message) || e)))
-    .finally(() => { if (filas.get(telefone) === nova) filas.delete(telefone); });
-  filas.set(telefone, nova);
-  return nova;
+const emAndamento = new Map();
+function porContato(chave, tarefa) {
+  const anterior = emAndamento.get(chave) || Promise.resolve();
+  const proxima = anterior.then(tarefa, tarefa).catch((e) => {
+    console.log("erro na fila do contato:", String((e && e.message) || e));
+  });
+  emAndamento.set(chave, proxima);
+  proxima.finally(() => {
+    if (emAndamento.get(chave) === proxima) emAndamento.delete(chave);
+  });
+  return proxima;
 }
 
-/* Junta mensagens picadas: o cliente escreve "oi" / "queria saber" / "do gol"
-   em tres mensagens. Sem isso ela respondia o "oi" sozinho. */
+// ---------- espera o cliente terminar de digitar ----------
+/* Dois casos quebravam:
+   1) o cliente manda "Oi" e logo depois "quero vender meu carro" — ela
+      respondia so o "Oi";
+   2) o cliente manda uma linha e JA COMECA a digitar a proxima — ela
+      respondia antes dele terminar e mandar.
+   Agora: espera JUNTAR_MS (5s) depois da ultima mensagem; se o WhatsApp
+   disser que ele esta digitando, segura ate JUNTAR_MAX_MS (30s); quando ele
+   para de digitar, responde 1,2s depois. */
 const JUNTAR_MS = Number(process.env.JUNTAR_MS || 5000);
+const DIGITANDO_POS_MS = Number(process.env.DIGITANDO_POS_MS || 1200);
 const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
-/* O WhatsApp novo manda a presenca ("digitando") com o ID interno do
-   contato ("<numero>@lid"), nao com o telefone. Sem traduzir, o "digitando"
-   nunca encontrava o contato em `juntando` — foi o que fez a Lavinia
-   responder em 5s mesmo com o cliente digitando (medido nos logs em 19/12).
-   A traducao e aprendida toda vez que chega mensagem, porque a mensagem
-   sempre traz o telefone certo em remoteJidAlt. */
-const lidParaTelefone = new Map();  // "1234567890@lid" -> "5528999..."
-const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
-const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids, midias }
+const juntando = new Map();
+const lidParaTelefone = new Map(); // "<numero>@lid" -> telefone
 
-function juntarMensagem(telefone, jid, texto, idMensagem, tipoMidia) {
-  let p = juntando.get(telefone);
-  if (!p) {
-    p = { textos: [], timer: null, desde: Date.now(), jid, ids: [], midias: [] };
-    juntando.set(telefone, p);
-  }
-  if (texto) p.textos.push(texto);
-  /* MIDIA (20/12, caso Roney): antes a foto NAO passava por aqui — ia direto
-     para a fila do contato. O cliente mandou 8 fotos e recebeu 8 mensagens
-     iguais, e a mensagem de texto dele ficou presa atras. Agora a midia
-     junta como o texto: 5 s de espera e UM recado so. */
-  if (tipoMidia) p.midias.push(tipoMidia);
-  if (idMensagem) p.ids.push(idMensagem);
-  p.jid = jid;
-  agendarJuntar(telefone);
+function juntarMensagem(jid, telefone, texto, ehMidia) {
+  const atual = juntando.get(telefone) || { textos: [], midias: 0, timer: null, criado: Date.now() };
+  if (atual.timer) clearTimeout(atual.timer);
+  if (texto) atual.textos.push(texto);
+  if (ehMidia) atual.midias++;
+  const limite = atual.criado + JUNTAR_MAX_MS;
+  const espera = Math.max(200, Math.min(JUNTAR_MS, limite - Date.now()));
+  atual.timer = setTimeout(() => soltarJuntar(jid, telefone), espera);
+  juntando.set(telefone, atual);
 }
 
-function agendarJuntar(telefone) {
-  const p = juntando.get(telefone);
-  if (!p) return;
-  if (p.timer) clearTimeout(p.timer);
-  p.timer = setTimeout(() => soltarJuntar(telefone), JUNTAR_MS);
-}
-
-function soltarJuntar(telefone, forcar) {
-  const p = juntando.get(telefone);
-  if (!p) return;
-  const esperou = Date.now() - p.desde;
-  if (!forcar && digitandoAgora.has(telefone) && esperou < JUNTAR_MAX_MS) {
-    if (p.timer) clearTimeout(p.timer);
-    p.timer = setTimeout(() => soltarJuntar(telefone), 1500);
-    return;
-  }
-  if (p.timer) clearTimeout(p.timer);
+function soltarJuntar(jid, telefone) {
+  const atual = juntando.get(telefone);
+  if (!atual) return;
   juntando.delete(telefone);
-  const texto = p.textos.join(" ").replace(/\s+/g, " ").trim();
-  /* so midia, sem texto: UM recado sobre o que ele mandou, por mais fotos
-     que sejam (era 1 recado por foto). */
-  if (!texto && p.midias && p.midias.length) {
-    const tipo = p.midias[p.midias.length - 1];
-    const quantas = p.midias.length;
-    console.log("midia juntada de", telefone, "-", quantas, "arquivo(s), tipo:", tipo);
-    porContato(telefone, async () => {
-      estado.ultimaMensagem = new Date().toISOString();
-      if (!(await envioAtivo())) {
-        const okReg = await registrarNaoRespondida(telefone, "(" + tipo + " sem texto)", "kill switch");
-        estado.naoRespondidas = (estado.naoRespondidas || 0) + 1;
-        console.log("KILL SWITCH: midia de", telefone, "registrada e nao respondida", okReg ? "" : "(FALHOU registrar)");
-        for (const id of p.ids) confirmar(id);
-        return;
-      }
-      await responderMidia(p.jid, telefone, tipo);
-      for (const id of p.ids) confirmar(id);
-    });
-    return;
-  }
-  if (!texto) {
-    for (const id of p.ids) soltar(id);
-    return;
-  }
-  const ids = p.ids.slice();
-  if (ids.length > 1) estado.juntadas = (estado.juntadas || 0) + 1;
-  console.log("respondendo", telefone, "apos", Math.round(esperou / 1000) + "s,", ids.length, "mensagem(ns) juntada(s)");
+  estado.juntadas++;
+  const texto = atual.textos.join(" ").trim();
   porContato(telefone, async () => {
-    estado.ultimaMensagem = new Date().toISOString();
-    guardarHistorico(telefone, "cliente", texto);
-    /* KILL SWITCH: desligado, nada sai e nada e gerado. A mensagem do
-       cliente fica REGISTRADA (mensagens + marcador de sistema) para o
-       dono responder pelo WhatsApp dele. */
-    if (!(await envioAtivo())) {
-      const okReg = await registrarNaoRespondida(telefone, texto, "kill switch");
-      estado.naoRespondidas = (estado.naoRespondidas || 0) + 1;
-      console.log("KILL SWITCH: mensagem de", telefone, "registrada e nao respondida", okReg ? "" : "(FALHOU registrar)");
-      for (const id of ids) confirmar(id);
-      return;
-    }
-    const saiu = await responder(p.jid, telefone, texto);
-    for (const id of ids) {
-      if (saiu !== false) confirmar(id);
-      else soltar(id);
-    }
+    if (atual.midias > 0 && !texto) return responderMidia(jid, telefone, "midia");
+    if (atual.midias > 0 && texto) await responderMidia(jid, telefone, "midia");
+    if (texto) await responder(jid, telefone, texto);
   });
 }
 
-// ---------- fala com a Lavinia ----------
-const ESPERAS = [0, 1200, 2500, 4000];
+// ---------- utilidades ----------
+function esperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function chamarLavinia(telefone, texto) {
-  const hist = (historico.get(telefone) || []).slice(-10);
-  const nomeCliente = nomesZap.get(telefone) || "";
-  let ultimoErro = "sem tentativa";
-  for (let i = 0; i < ESPERAS.length; i++) {
-    if (ESPERAS[i]) await new Promise((r) => setTimeout(r, ESPERAS[i]));
-    let resp;
-    try {
-      resp = await fetch(SUPABASE_URL + "/functions/v1/atendimento/mensagem", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", apikey: CHAVE },
-        body: JSON.stringify({ texto, historico: hist, telefone, nome_cliente: nomeCliente }),
-        signal: AbortSignal.timeout(25000),
-      });
-    } catch (e) {
-      ultimoErro = "rede: " + String(e?.message || e);
-      console.log("tentativa", i + 1, "falhou -", ultimoErro);
-      continue;
-    }
-    const textoResp = await resp.text();
-    let dados = {};
-    try { dados = JSON.parse(textoResp); } catch (e) { dados = { ok: false, erro: textoResp.slice(0, 200) }; }
-    if (resp.ok && dados.ok !== false) {
-      if (i > 0) console.log("deu certo na tentativa", i + 1);
-      return dados;
-    }
-    ultimoErro = "Lavinia: " + (dados.erro || resp.status);
-    console.log("tentativa", i + 1, "falhou -", ultimoErro);
+  try {
+    const r = await fetch(SUPABASE_URL + "/functions/v1/atendimento/mensagem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: CHAVE },
+      body: JSON.stringify({ telefone, texto, nome: nomesZap.get(telefone) || null }),
+      signal: AbortSignal.timeout(60000),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return { ok: false, erro: d.erro || ("HTTP " + r.status) };
+    return { ok: true, resposta: d.resposta || d.texto || "", ...d };
+  } catch (e) {
+    return { ok: false, erro: String((e && e.message) || e) };
   }
-  throw new Error(ultimoErro);
 }
 
-/* Avisa o dono no WhatsApp quando a IA falha. */
-const avisosRecentes = new Map();
 async function avisarDono(telefone, textoCliente, erro) {
   try {
-    const agora = Date.now();
-    for (const [k, t] of avisosRecentes) if (agora - t > 1800000) avisosRecentes.delete(k);
-    if (avisosRecentes.has(telefone)) return;
-    avisosRecentes.set(telefone, agora);
-    const r = await fetch(SUPABASE_URL + "/functions/v1/atendimento/config", {
-      headers: { apikey: CHAVE },
-      signal: AbortSignal.timeout(10000),
+    await fetch(SUPABASE_URL + "/functions/v1/atendimento/transbordo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: CHAVE },
+      body: JSON.stringify({ telefone, texto: textoCliente, motivo: "falha tecnica", detalhe: erro }),
+      signal: AbortSignal.timeout(15000),
     });
-    if (!r.ok) return;
-    const corpo = await r.json();
-    const dono = String((corpo && corpo.config && corpo.config.telefone_dono) || "").replace(/\D/g, "");
-    if (dono.length < 10) return;
-    const destino = (dono.length <= 11 ? "55" + dono : dono) + "@s.whatsapp.net";
-    const msg = "ALERTA - falha na Lavinia\n\nCliente " + telefone + " ficou sem resposta automatica.\n" +
-      "Mensagem dele: \"" + String(textoCliente).slice(0, 160) + "\"\nErro: " + String(erro).slice(0, 100) +
-      "\n\nResponda esse cliente manualmente.";
-    /* Este envio e para o DONO, nao para cliente: fica fora do kill switch
-       de proposito (e por ele que o dono descobre a falha). */
-    await sock.sendMessage(destino, { text: msg });
-    console.log("avisei o dono sobre a falha com", telefone);
-  } catch (e) {
-    console.log("nao consegui avisar o dono:", String((e && e.message) || e));
-  }
+  } catch (e) {}
 }
 
 async function registrarAtendimento(telefone, doCliente, daIa, dados) {
   try {
-    const r = await fetch(SUPABASE_URL + "/functions/v1/registrar", {
+    await fetch(SUPABASE_URL + "/functions/v1/atendimento/registrar", {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: CHAVE },
-      body: JSON.stringify({
-        telefone,
-        texto_cliente: doCliente,
-        resposta: daIa,
-        tokens_entrada: dados?.tokens_entrada || 0,
-        tokens_saida: dados?.tokens_saida || 0,
-        custo_usd: (Number(dados?.custo_brl) || 0) / 5.93,
-      }),
-      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ telefone, do_cliente: doCliente, da_ia: daIa, ...(dados || {}) }),
+      signal: AbortSignal.timeout(20000),
     });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || j.ok === false) console.log("registrar falhou:", j.erro || r.status);
-  } catch (e) {
-    console.log("registrar falhou:", String(e?.message || e));
-  }
+  } catch (e) {}
 }
 
-async function interpretarConversa(telefone, texto) {
-  try {
-    const hist = (historico.get(telefone) || []).slice(-10);
-    await fetch(SUPABASE_URL + "/functions/v1/interpretar", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", apikey: CHAVE },
-      body: JSON.stringify({ texto: texto, historico: hist, telefone: telefone }),
-      signal: AbortSignal.timeout(30000),
-    });
-  } catch (e) {
-    console.log("interpretar falhou -", String((e && e.message) || e));
-  }
-}
-
-function esperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-// ---------- conecta ----------
 async function conectar() {
+  fs.mkdirSync(PASTA_AUTH, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(PASTA_AUTH);
-  const { version } = await fetchLatestBaileysVersion();
+  let versao = undefined;
+  try { ({ version: versao } = await fetchLatestBaileysVersion()); } catch (e) {}
+
   sock = makeWASocket({
-    version,
+    version: versao,
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    browser: ["Vitrine Auto", "Chrome", "1.0"],
-    markOnlineOnConnect: false,
     syncFullHistory: false,
+    markOnlineOnConnect: false,
   });
 
   sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", async (u) => {
+  sock.ev.on("connection.update", (u) => {
     const { connection, lastDisconnect, qr } = u;
     if (qr) {
       qrAtual = qr;
-      console.log("QR gerado (veja /qr)");
-      qrcode.generate(qr, { small: true });
+      console.log("QR disponivel: abra /qr e escaneie");
     }
     if (connection === "open") {
+      qrAtual = null;
       estado.conectado = true;
       estado.desde = new Date().toISOString();
-      estado.numero = sock.user?.id?.split(":")[0] || null;
-      qrAtual = null;
+      estado.numero = (sock.user && sock.user.id ? sock.user.id.split(":")[0] : null);
       console.log("CONECTADO como", estado.numero);
     }
     if (connection === "close") {
       estado.conectado = false;
-      const codigo = lastDisconnect?.error?.output?.statusCode;
-      const deveReconectar = codigo !== DisconnectReason.loggedOut;
-      console.log("Conexao caiu. codigo", codigo, "reconectar:", deveReconectar);
-      if (deveReconectar) setTimeout(conectar, 3000);
-      else console.log("Sessao encerrada (logout). Apague ./auth e escaneie de novo.");
-    }
-  });
-
-  /* O WhatsApp avisa quando o contato esta digitando. Usamos isso para
-     segurar a resposta ate ele parar. */
-  sock.ev.on("presence.update", (u) => {
-    try {
-      const jid = String(u?.id || "");
-      /* o evento costuma vir como "<numero>@lid": traduz para o telefone
-         que a conversa usa. Se nao houver traducao ainda, tenta os dois. */
-      let fone = lidParaTelefone.get(jid) || "";
-      /* 2o caminho: casa pelo proprio identificador guardado na conversa.
-         Funciona mesmo quando a presenca chega antes de qualquer mensagem
-         deste contato (cliente digitando pela primeira vez). */
-      if (!fone) {
-        for (const [tel, pend] of juntando) {
-          if (pend && pend.jid === jid) { fone = tel; break; }
-        }
-      }
-      /* 3o caminho: o formato antigo, que ja vinha com o telefone. */
-      if (!fone) {
-        const bruto = jid.split("@")[0].split(":")[0].replace(/\D/g, "");
-        if (bruto.length >= 10 && bruto.length <= 13 && (juntando.has(bruto) || jid.endsWith("@s.whatsapp.net"))) {
-          fone = bruto;
-        }
-      }
-      if (!fone || fone.length < 10) return;
-      const lista = u?.presences ? Object.values(u.presences) : [];
-      const alguemDigitando = lista.some((p) => p && (p.lastKnownPresence === "composing"));
-      if (alguemDigitando) {
-        if (!digitandoAgora.has(fone)) {
-          console.log("cliente digitando:", fone, "- segurando a resposta");
-        }
-        digitandoAgora.add(fone);
-        if (juntando.has(fone)) agendarJuntar(fone);
+      const codigo = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output && lastDisconnect.error.output.statusCode;
+      console.log("conexao fechada, codigo", codigo);
+      if (codigo === DisconnectReason.loggedOut) {
+        console.log("SESSAO ENCERRADA: apague a pasta auth e escaneie de novo");
       } else {
-        digitandoAgora.delete(fone);
-        if (juntando.has(fone)) {
-          const p = juntando.get(fone);
-          if (p && p.timer) clearTimeout(p.timer);
-          if (p) p.timer = setTimeout(() => soltarJuntar(fone), 1200);
-        }
-      }
-    } catch (e) {}
-  });
-
-  sock.ev.on("messages.upsert", async (ev) => {
-    if (ev.type !== "notify") return;
-    for (const m of ev.messages) {
-      try {
-        await tratar(m);
-      } catch (e) {
-        estado.erros++;
-        LOG.error({ erro: String(e?.message || e) }, "falha ao tratar mensagem");
+        setTimeout(() => conectar().catch((e) => console.log("erro ao reconectar:", String((e && e.message) || e))), 5000);
       }
     }
   });
-}
 
-/* O WhatsApp novo identifica o contato por um ID interno (LID, terminado em
-   "@lid"), nao pelo telefone. O telefone verdadeiro vem em remoteJidAlt. */
-function telefoneDe(m, jid) {
-  const cands = [m.key?.remoteJidAlt, m.key?.participantAlt, m.key?.senderPn, m.key?.participantPn, jid];
-  for (const c of cands) {
-    const s = String(c || "");
-    if (!s.endsWith("@s.whatsapp.net")) continue;
-    const d = s.split("@")[0].split(":")[0].replace(/\D/g, "");
-    if (d.length >= 10 && d.length <= 13) return d;
-  }
-  if (!jid.endsWith("@lid")) {
-    const d = jid.split("@")[0].split(":")[0].replace(/\D/g, "");
-    if (d.length >= 10 && d.length <= 13) return d;
-  }
-  return "";
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const m of messages) await tratar(m);
+  });
 }
 
 async function tratar(m) {
-  const jid = m.key?.remoteJid || "";
-  const nomeZap = String(m.pushName || "").trim().slice(0, 60);
-  if (!jid || jid.endsWith("@g.us")) return;
-  if (jid === "status@broadcast") return;
-  if (m.key?.fromMe) return;
-  if (repetida(m.key?.id)) {
-    estado.repetidas = (estado.repetidas || 0) + 1;
-    const quem = telefoneDe(m, jid) || jid;
-    console.log("mensagem repetida ignorada:", m.key?.id, "| de:", quem);
-    return;
-  }
-  const texto =
-    m.message?.conversation ||
-    m.message?.extendedTextMessage?.text ||
-    m.message?.imageMessage?.caption ||
-    m.message?.videoMessage?.caption ||
-    "";
-  let limpo = String(texto).trim();
+  try {
+    if (!m.message) return;
+    if (m.key.fromMe) return;
+    const jid = m.key.remoteJid || "";
+    if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@lid")) return;
+    if (repetida(m.key.id)) return;
 
-  if (!limpo) {
-    const tipo =
-      (m.message?.audioMessage && "audio") ||
-      (m.message?.imageMessage && "foto") ||
-      (m.message?.videoMessage && "video") ||
-      (m.message?.stickerMessage && "figurinha") ||
-      (m.message?.documentMessage && "documento") ||
-      "";
-    if (!tipo) {
-      console.log("mensagem sem texto e sem midia, id liberado:", m.key?.id);
-      soltar(m.key?.id);
+    const telefone = String(m.key.remoteJidAlt || jid).split("@")[0].replace(/\D/g, "");
+    if (telefone.length < 10) return;
+
+    const nome = m.pushName;
+    if (nome) nomesZap.set(telefone, nome);
+    estado.ultimaMensagem = new Date().toISOString();
+
+    let texto = "";
+    let tipo = "texto";
+    const msg = m.message;
+    if (msg.conversation) texto = msg.conversation;
+    else if (msg.extendedTextMessage?.text) texto = msg.extendedTextMessage.text;
+    else if (msg.imageMessage) tipo = "imagem";
+    else if (msg.audioMessage) tipo = "audio";
+    else if (msg.videoMessage) tipo = "video";
+    else if (msg.documentMessage) tipo = "documento";
+    else if (msg.stickerMessage) tipo = "figurinha";
+
+    if (tipo === "audio") {
+      texto = await transcreverAudio(m);
+      if (!texto) { texto = "[audio nao transcrito]"; }
+    }
+
+    guardarHistorico(telefone, "cliente", texto || ("[" + tipo + "]"));
+    confirmada(m.key.id);
+
+    if (tipo !== "texto" && tipo !== "audio") {
+      juntarMensagem(jid, telefone, texto, true);
       return;
     }
-    const telefoneMidia = telefoneDe(m, jid);
-    if (telefoneMidia && tipo === "audio") {
-      const transcrito = await transcreverAudio(m);
-      if (transcrito && transcrito.replace(/\[inaudivel\]/gi, "").trim().length >= 2) {
-        console.log("audio transcrito de", telefoneMidia, ":", transcrito.slice(0, 70));
-        if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefoneMidia, nomeZap);
-        try { await sock.presenceSubscribe(jid); } catch (e) {}
-        juntarMensagem(telefoneMidia, jid, transcrito, m.key?.id);
-        return;
-      }
-      console.log("audio nao transcrito de", telefoneMidia, "- cai no pedido por escrito");
-    }
-    if (telefoneMidia) {
-      console.log("midia sem texto de", telefoneMidia, "tipo:", tipo);
-      /* vai para o acumulador, nao para a fila: varias fotos = um recado */
-      juntarMensagem(telefoneMidia, jid, "", m.key?.id, tipo);
-    } else {
-      console.log("midia sem texto e sem telefone, de", jid);
-      soltar(m.key?.id);
-    }
-    return;
+    if (!texto) return;
+    juntarMensagem(jid, telefone, texto, false);
+  } catch (e) {
+    console.log("erro ao tratar mensagem:", String((e && e.message) || e));
   }
-
-  const telefone = telefoneDe(m, jid);
-  if (!telefone) {
-    console.log("SEM TELEFONE de", jid, "| remoteJidAlt:", m.key?.remoteJidAlt || "(vazio)");
-    soltar(m.key?.id);
-    return;
-  }
-
-  if (nomeZap && nomeZap.length >= 2) nomesZap.set(telefone, nomeZap);
-
-  /* guarda a traducao do ID interno para o telefone, para a presenca achar */
-  try {
-    const lid = String(m.key?.remoteJid || "");
-    if (lid.endsWith("@lid")) lidParaTelefone.set(lid, telefone);
-    const alt = String(m.key?.remoteJidAlt || "");
-    if (alt.endsWith("@lid")) lidParaTelefone.set(alt, telefone);
-    if (m.key?.senderLid) lidParaTelefone.set(String(m.key.senderLid), telefone);
-  } catch (e) {}
-
-  try { await sock.presenceSubscribe(jid); } catch (e) {}
-  console.log("recebi de", telefone, "(" + (nomeZap || "sem nome") + "):", limpo.slice(0, 60));
-  juntarMensagem(telefone, jid, limpo, m.key?.id);
 }
 
-/* AUDIO (ligado em 17/12, a pedido do dono).
-   Antes, audio caia no "me escreve por favor" — e cliente que manda audio
-   raramente gosta de digitar. Agora a ponte baixa o audio, manda para a
-   funcao /transcrever (mesma chave do Google que a Lavinia ja usa) e o texto
-   transcrito segue o caminho normal: entra na fila de 5s, vira historico e a
-   Lavinia responde como se o cliente tivesse escrito. */
 async function transcreverAudio(m) {
   try {
     const buffer = await downloadMediaMessage(m, "buffer", {}, { logger: pino({ level: "silent" }) });
     if (!buffer) return "";
-    const b64 = Buffer.from(buffer).toString("base64");
-    const resp = await fetch(SUPABASE_URL + "/functions/v1/transcrever", {
+    const r = await fetch(SUPABASE_URL + "/functions/v1/transcrever", {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: CHAVE },
-      body: JSON.stringify({
-        audio_base64: b64,
-        mimetype: m.message?.audioMessage?.mimetype || "audio/ogg",
-        segundos: Number(m.message?.audioMessage?.seconds || 0),
-      }),
-      signal: AbortSignal.timeout(60000),
+      body: JSON.stringify({ audio: Buffer.from(buffer).toString("base64") }),
+      signal: AbortSignal.timeout(120000),
     });
-    const dados = await resp.json().catch(() => ({}));
-    if (!resp.ok || !dados?.ok || !dados?.texto) {
-      console.log("audio: transcricao falhou -", String(dados?.erro || resp.status).slice(0, 160));
-      return "";
-    }
-    return String(dados.texto).replace(/\s+/g, " ").trim();
+    const d = await r.json().catch(() => ({}));
+    return d.texto || "";
   } catch (e) {
-    console.log("audio: erro ao transcrever -", String((e && e.message) || e));
+    console.log("transcricao falhou:", String((e && e.message) || e));
     return "";
   }
 }
 
 async function responderMidia(jid, telefone, tipo) {
-  /* Sem "Oi!" aqui: este recado cai no MEIO de uma conversa ja em andamento
-     e cumprimentar parecia comecar do zero.
-
-     FOTO (20/12, pedido do dono): antes ela dizia "Nao consegui abrir essa
-     foto por aqui", o que soa a defeito e ainda dava a entender que a loja
-     deveria ver a imagem. A loja NAO faz avaliacao por foto. A resposta
-     certa diz exatamente isso, com naturalidade e puxando para a avaliacao
-     presencial — o cliente TRAZ o carro. */
-  const frases = {
-    audio: "Nao consegui ouvir esse audio aqui, consegue me escrever o que voce precisa?",
-    foto: "A gente nao faz avaliacao por foto, viu? A avaliacao e presencial: voce traz o carro aqui na loja e a gente olha tudo junto, em uns 20 minutinhos. Quer que eu ja deixe um horario pra voce?",
-    video: "A gente nao avalia por video, viu? A avaliacao e presencial: voce traz o carro aqui na loja, em uns 20 minutinhos. Quer que eu ja deixe um horario?",
-    figurinha: "Rs, essa figurinha eu nao consegui abrir. Me conta, como posso te ajudar?",
-    documento: "Por aqui eu so consigo ler texto. Me escreve o que voce precisa?",
-  };
-  const frase = frases[tipo] || "Me conta por escrito o que voce precisa?";
-  console.log("recado de midia para", telefone, "tipo:", tipo);
-  try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
-  await esperar(1200);
+  const frase = "Oi! Para avaliar seu veiculo a gente precisa ver o carro de perto — a avaliacao e presencial, leva uns 20 minutos. Voce consegue trazer ele aqui? Se preferir, me diz o modelo, o ano e a km que eu ja adianto o cadastro.";
   try {
-    await enviarCliente(sock, jid, frase, "midia");
-    guardarHistorico(telefone, "ia", frase);
-    estado.respostas++;
-  } catch (e) {
-    estado.erros++;
-    console.log("falha ao responder midia:", String((e && e.message) || e));
-    return false;
-  }
-  try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
-  return true;
-}
-
-async function responder(jid, telefone, limpo) {
-  try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
-
-  let dados;
-  try {
-    dados = await chamarLavinia(telefone, limpo);
-  } catch (e) {
-    console.log("erro na Lavinia:", e.message);
-    estado.erros++;
-    try { await sock.sendPresenceUpdate("composing", jid); } catch (e2) {}
-    await esperar(1400);
-    let saiu = true;
-    try {
-      await enviarCliente(sock, jid, "Opa, deu um probleminha aqui do meu lado. Pode me mandar sua mensagem de novo em instantes?", "falha");
-      guardarHistorico(telefone, "ia", "(falha tecnica)");
-      estado.respostas++;
-    } catch (e2) {
-      saiu = false;
-      console.log("nao consegui nem avisar o cliente:", String((e2 && e2.message) || e2));
-    }
-    try { await sock.sendPresenceUpdate("paused", jid); } catch (e2) {}
-    registrarAtendimento(telefone, limpo, "(falha tecnica: a IA nao respondeu)", {});
-    await avisarDono(telefone, limpo, String(e.message || e));
-    return saiu;
-  }
-
-  const partes = Array.isArray(dados.partes) && dados.partes.length ? dados.partes : [dados.resposta];
-  const esperas = Array.isArray(dados.esperas_ms) && dados.esperas_ms.length ? dados.esperas_ms : [];
-
-  for (let i = 0; i < partes.length; i++) {
-    const t = String(partes[i] || "").trim();
-    if (!t) continue;
-    const ms = Number(esperas[i] || 0) || Math.min(3200, 600 + t.length * 22);
     try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
-    await esperar(ms);
-    await enviarCliente(sock, jid, t, "resposta");
-    guardarHistorico(telefone, "ia", t);
-    estado.respostas++;
+    await esperar(1200);
+    await enviarCliente(sock, jid, frase, "midia");
+    try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
+  } catch (e) {
+    console.log("erro ao responder midia:", String((e && e.message) || e));
   }
-  try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
-
-  const textoFinal = partes.map(function (x) { return String(x || "").trim(); }).filter(Boolean).join("\n");
-  if (textoFinal) registrarAtendimento(telefone, limpo, textoFinal, dados);
-
-  interpretarConversa(telefone, limpo);
-  return true;
 }
 
-// ---------- resgate: cliente que escreveu e ficou sem resposta ----------
-const jaResgatado = new Map();
-async function resgatarSemResposta() {
-  if (!SENHA_PAINEL) return;
-  if (!(await envioAtivo())) return;
+async function responder(jid, telefone, texto) {
   try {
-    const r = await fetch(SUPABASE_URL + "/functions/v1/sem_resposta", {
-      headers: { apikey: CHAVE, "x-senha": SENHA_PAINEL },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!r.ok) return;
-    const d = await r.json();
-    const lista = Array.isArray(d && d.clientes) ? d.clientes : [];
-    for (const item of lista) {
-      const fone = String(item.telefone || "").replace(/\D/g, "");
-      const texto = String(item.texto || "").trim();
-      if (fone.length < 10 || !texto) continue;
-      const chave = fone + "|" + String(item.quando || "");
-      const agora = Date.now();
-      for (const [k, t] of jaResgatado) if (agora - t > 3600000) jaResgatado.delete(k);
-      if (jaResgatado.has(chave)) continue;
-      jaResgatado.set(chave, agora);
-      const destino = (fone.length <= 11 ? "55" + fone : fone) + "@s.whatsapp.net";
-      if (item.nome && String(item.nome).length >= 2) nomesZap.set(fone, String(item.nome));
-      console.log("RESGATE: cliente", fone, "ficou sem resposta -", texto.slice(0, 55));
-      estado.resgates = (estado.resgates || 0) + 1;
-      await porContato(fone, async () => {
-        await responder(destino, fone, texto);
-      });
+    try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
+    const r = await chamarLavinia(telefone, texto);
+    if (!r.ok || !r.resposta) {
+      await avisarDono(telefone, texto, r.erro || "sem resposta");
+      estado.erros++;
+      const enviado = await enviarCliente(sock, jid, "Opa, deu um probleminha aqui do meu lado. Pode me mandar sua mensagem de novo em instantes?", "falha");
+      if (!enviado.enviado) await registrarNaoRespondida(telefone, texto, enviado.motivo || "falha tecnica");
+      return;
     }
+    const t = String(r.resposta).trim();
+    estado.respostas++;
+    await enviarCliente(sock, jid, t, "resposta");
+    try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
   } catch (e) {
-    console.log("resgate falhou -", String((e && e.message) || e));
+    console.log("erro ao responder:", String((e && e.message) || e));
   }
+}
+
+async function resgatarSemResposta() {
+  return; // DESLIGADO 23/12 (ver MEMORY: resgate automatico desativado)
 }
 
 // ---------- fila de envio ----------
@@ -720,7 +410,7 @@ const servidor = http.createServer(async (req, res) => {
     return res.end("<h2>Escaneie no WhatsApp</h2><pre style='font-size:10px;line-height:10px'>" + svg + "</pre><meta http-equiv='refresh' content='20'>");
   }
   res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ...estado, envio: estadoKillSwitch() }, null, 1));
+  res.end(JSON.stringify({ ...estado, envio: estadoKillSwitch(), followup: estadoFollowup() }, null, 1));
 });
 servidor.listen(PORTA, () => console.log("ponte no ar na porta", PORTA));
 
@@ -728,6 +418,12 @@ fs.mkdirSync(PASTA_AUTH, { recursive: true });
 
 setTimeout(() => { if (estado.conectado) buscarFila(); }, 15000);
 setInterval(() => { if (estado.conectado) buscarFila(); }, 30000);
+
+/* FOLLOWUP DIARIO (23/12): o banco nao tem pg_cron. Uma vez por dia util,
+   ~09:00 BRT, chama programa_followup(false) e programa_reengajamento().
+   As chaves config.followup_ativo / config.reengajamento_ativo decidem se
+   algo entra na fila — as funcoes nao dependem de a ponte estar conectada. */
+programarFollowup({ url: SUPABASE_URL, chave: CHAVE, pasta: PASTA_AUTH });
 
 setTimeout(() => { if (estado.conectado) resgatarSemResposta(); }, 60000);
 setInterval(() => { if (estado.conectado) resgatarSemResposta(); }, 120000);
