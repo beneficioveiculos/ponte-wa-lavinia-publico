@@ -60,75 +60,80 @@ const jaVi = new Map();
 function repetida(id) {
   if (!id) return false;
   const agora = Date.now();
-  for (const [k, v] of jaVi) if (agora - v.t > 15 * 60000) jaVi.delete(k);
-  if (jaVi.has(id)) return true;
+  for (const [k, v] of jaVi) if (agora - v.t > 600000) jaVi.delete(k);
+  const v = jaVi.get(id);
+  if (v && v.confirmada) return true;
+  if (v && agora - v.t < 90000) return true; // ainda sendo processada
   jaVi.set(id, { t: agora, confirmada: false });
   return false;
 }
-function confirmada(id) {
+function confirmar(id) {
   if (!id) return;
   const v = jaVi.get(id);
   if (v) v.confirmada = true;
-  else jaVi.set(id, { t: Date.now(), confirmada: true });
 }
-/* Solta o id quando a mensagem NAO foi respondida, para que uma reentrega
-   do WhatsApp consiga processar (caso da Elisangela, 16/12 as 17:43). */
 function soltar(id) {
   if (!id) return;
-  const v = jaVi.get(id);
-  if (v && !v.confirmada) jaVi.delete(id);
+  jaVi.delete(id);
 }
 
 /* Fila por contato: uma resposta por vez por cliente. */
-const emAndamento = new Map();
-function porContato(chave, tarefa) {
-  const anterior = emAndamento.get(chave) || Promise.resolve();
-  const proxima = anterior.then(tarefa, tarefa).catch((e) => {
-    console.log("erro na fila do contato:", String((e && e.message) || e));
-  });
-  emAndamento.set(chave, proxima);
-  proxima.finally(() => {
-    if (emAndamento.get(chave) === proxima) emAndamento.delete(chave);
-  });
-  return proxima;
+const filas = new Map();
+function porContato(telefone, tarefa) {
+  const anterior = filas.get(telefone) || Promise.resolve();
+  const nova = anterior
+    .catch(() => {})
+    .then(tarefa)
+    .catch((e) => console.log("erro na fila do contato:", String((e && e.message) || e)))
+    .finally(() => { if (filas.get(telefone) === nova) filas.delete(telefone); });
+  filas.set(telefone, nova);
+  return nova;
 }
 
-// ---------- espera o cliente terminar de digitar ----------
-/* Dois casos quebravam:
-   1) o cliente manda "Oi" e logo depois "quero vender meu carro" — ela
-      respondia so o "Oi";
-   2) o cliente manda uma linha e JA COMECA a digitar a proxima — ela
-      respondia antes dele terminar e mandar.
-   Agora: espera JUNTAR_MS (5s) depois da ultima mensagem; se o WhatsApp
-   disser que ele esta digitando, segura ate JUNTAR_MAX_MS (30s); quando ele
-   para de digitar, responde 1,2s depois. */
+/* Junta mensagens picadas: o cliente escreve "oi" / "queria saber" / "do gol"
+   em tres mensagens. Sem isso ela respondia o "oi" sozinho. */
 const JUNTAR_MS = Number(process.env.JUNTAR_MS || 5000);
-const DIGITANDO_POS_MS = Number(process.env.DIGITANDO_POS_MS || 1200);
 const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
-const juntando = new Map();
-const lidParaTelefone = new Map(); // "<numero>@lid" -> telefone
+/* O WhatsApp novo manda a presenca ("digitando") com o ID interno do
+   contato ("<numero>@lid"), nao com o telefone. Sem traduzir, o "digitando"
+   nunca encontrava o contato em `juntando` — foi o que fez a Lavinia
+   responder em 5s mesmo com o cliente digitando (medido nos logs em 19/12).
+   A traducao e aprendida toda vez que chega mensagem, porque a mensagem
+   sempre traz o telefone certo em remoteJidAlt. */
+const lidParaTelefone = new Map();  // "1234567890@lid" -> "5528999..."
+const digitandoAgora = new Set();   // telefones que o WhatsApp disse estar digitando
+const juntando = new Map();         // telefone -> { textos, timer, desde, jid, ids, midias }
 
-function juntarMensagem(jid, telefone, texto, ehMidia) {
-  const atual = juntando.get(telefone) || { textos: [], midias: 0, timer: null, criado: Date.now() };
+function juntarMensagem(jid, telefone, texto, tipoMidia) {
+  const atual = juntando.get(telefone) || { textos: [], midias: [], timer: null, desde: Date.now(), jid, ids: [] };
   if (atual.timer) clearTimeout(atual.timer);
   if (texto) atual.textos.push(texto);
-  if (ehMidia) atual.midias++;
-  const limite = atual.criado + JUNTAR_MAX_MS;
-  const espera = Math.max(200, Math.min(JUNTAR_MS, limite - Date.now()));
-  atual.timer = setTimeout(() => soltarJuntar(jid, telefone), espera);
+  if (tipoMidia) atual.midias.push(tipoMidia);
+  atual.jid = jid;
+  atual.timer = setTimeout(() => soltarJuntar(telefone), esperarJuntar(atual));
   juntando.set(telefone, atual);
 }
 
-function soltarJuntar(jid, telefone) {
+function esperarJuntar(atual) {
+  const restanteJanela = atual.desde + JUNTAR_MAX_MS - Date.now();
+  const base = digitandoAgora.has(atual.telefone) ? 1500 : JUNTAR_MS;
+  return Math.max(300, Math.min(base, Math.max(300, restanteJanela)));
+}
+
+function soltarJuntar(telefone) {
   const atual = juntando.get(telefone);
   if (!atual) return;
   juntando.delete(telefone);
   estado.juntadas++;
   const texto = atual.textos.join(" ").trim();
+  const nMidias = atual.midias.length;
   porContato(telefone, async () => {
-    if (atual.midias > 0 && !texto) return responderMidia(jid, telefone, "midia");
-    if (atual.midias > 0 && texto) await responderMidia(jid, telefone, "midia");
-    if (texto) await responder(jid, telefone, texto);
+    if (nMidias > 0) {
+      // TODAS as fotos/audios viram UM recado so (defeito de 20/12: 8 fotos = 8 respostas)
+      await responderMidia(atual.jid, telefone, nMidias, texto);
+      return;
+    }
+    if (texto) await responder(atual.jid, telefone, texto);
   });
 }
 
@@ -215,6 +220,25 @@ async function conectar() {
     }
   });
 
+  sock.ev.on("presence.update", ({ id, presences }) => {
+    try {
+      const bruto = String(id || "");
+      const chave = bruto.includes("@") ? bruto : bruto + "@s.whatsapp.net";
+      const telefone = lidParaTelefone.get(chave) || chave.split("@")[0].replace(/\D/g, "");
+      if (!telefone || telefone.length < 10) return;
+      const p = presences && presences[chave];
+      const estadoPresenca = p && (p.lastKnownPresence || p);
+      const estaDigitando = estadoPresenca === "composing" || estadoPresenca === "recording";
+      if (estaDigitando) digitandoAgora.add(telefone);
+      else digitandoAgora.delete(telefone);
+      const atual = juntando.get(telefone);
+      if (!estaDigitando && atual && atual.timer) {
+        clearTimeout(atual.timer);
+        atual.timer = setTimeout(() => soltarJuntar(telefone), 1200);
+      }
+    } catch (e) {}
+  });
+
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
     for (const m of messages) await tratar(m);
@@ -229,8 +253,14 @@ async function tratar(m) {
     if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@lid")) return;
     if (repetida(m.key.id)) return;
 
-    const telefone = String(m.key.remoteJidAlt || jid).split("@")[0].replace(/\D/g, "");
+    const alt = m.key.remoteJidAlt ? String(m.key.remoteJidAlt) : "";
+    const bruto = alt || jid;
+    const telefone = bruto.split("@")[0].replace(/\D/g, "");
     if (telefone.length < 10) return;
+    // aprende a traducao "@lid" -> telefone (defeito do "digitando", 19/12)
+    if (jid.endsWith("@lid")) lidParaTelefone.set(jid, telefone);
+    if (alt.includes("@lid")) lidParaTelefone.set(alt, telefone);
+    lidParaTelefone.set(telefone + "@s.whatsapp.net", telefone);
 
     const nome = m.pushName;
     if (nome) nomesZap.set(telefone, nome);
@@ -248,19 +278,20 @@ async function tratar(m) {
     else if (msg.stickerMessage) tipo = "figurinha";
 
     if (tipo === "audio") {
-      texto = await transcreverAudio(m);
-      if (!texto) { texto = "[audio nao transcrito]"; }
+      const t = await transcreverAudio(m);
+      texto = t || "[audio nao transcrito]";
     }
 
     guardarHistorico(telefone, "cliente", texto || ("[" + tipo + "]"));
-    confirmada(m.key.id);
+    confirmar(m.key.id);
 
     if (tipo !== "texto" && tipo !== "audio") {
-      juntarMensagem(jid, telefone, texto, true);
+      // midia: acumula no MESMO balde do texto (correcao de 20/12)
+      juntarMensagem(jid, telefone, "", tipo);
       return;
     }
     if (!texto) return;
-    juntarMensagem(jid, telefone, texto, false);
+    juntarMensagem(jid, telefone, texto, null);
   } catch (e) {
     console.log("erro ao tratar mensagem:", String((e && e.message) || e));
   }
@@ -284,13 +315,16 @@ async function transcreverAudio(m) {
   }
 }
 
-async function responderMidia(jid, telefone, tipo) {
-  const frase = "Oi! Para avaliar seu veiculo a gente precisa ver o carro de perto — a avaliacao e presencial, leva uns 20 minutos. Voce consegue trazer ele aqui? Se preferir, me diz o modelo, o ano e a km que eu ja adianto o cadastro.";
+/* A loja NAO faz avaliacao por foto. A frase nunca diz "nao consegui abrir
+   essa foto". Um recado so, mesmo com 8 fotos na mesma rajada. */
+async function responderMidia(jid, telefone, quantidade, textoJunto) {
+  const frase = "Pra avaliar seu veiculo a gente precisa ver o carro de perto — a avaliacao e presencial e leva uns 20 minutos, e voce traz o carro aqui. Me diz o modelo, o ano e a km dele?";
   try {
     try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
     await esperar(1200);
     await enviarCliente(sock, jid, frase, "midia");
     try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
+    if (textoJunto) await responder(jid, telefone, textoJunto);
   } catch (e) {
     console.log("erro ao responder midia:", String((e && e.message) || e));
   }
@@ -316,8 +350,10 @@ async function responder(jid, telefone, texto) {
   }
 }
 
+/* DESLIGADO em 23/12: o resgate automatico disparava retomada para lead
+   antigo. A funcao sem_resposta no Supabase responde 503. Vazio de proposito. */
 async function resgatarSemResposta() {
-  return; // DESLIGADO 23/12 (ver MEMORY: resgate automatico desativado)
+  return;
 }
 
 // ---------- fila de envio ----------
