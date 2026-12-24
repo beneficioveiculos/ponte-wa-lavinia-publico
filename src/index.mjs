@@ -1,6 +1,7 @@
 // Ponte WhatsApp <-> Lavinia (QR Code)
 // Roda 24h no Railway. Recebe a mensagem do cliente, chama a Lavinia no Supabase
 // e devolve a resposta pelo mesmo WhatsApp, respeitando o tempo de "digitando".
+// v2 (23/12/2026): TODO envio para cliente passa por src/envio.mjs (kill switch).
 import * as Baileys from "@whiskeysockets/baileys";
 
 const makeWASocket = Baileys.makeWASocket || Baileys.default?.makeWASocket;
@@ -17,6 +18,13 @@ import qrcode from "qrcode-terminal";
 import pino from "pino";
 import http from "node:http";
 import fs from "node:fs";
+import {
+  configurarEnv,
+  envioAtivo,
+  estadoAtual as estadoKillSwitch,
+  enviarCliente,
+  registrarNaoRespondida,
+} from "./envio.mjs";
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const CHAVE = process.env.SUPABASE_CHAVE || "";
@@ -25,10 +33,14 @@ const PORTA = Number(process.env.PORT || 8080);
 const PASTA_AUTH = process.env.AUTH_DIR || "./auth";
 const LOG = pino({ level: "info" });
 
+/* KILL SWITCH: o portao unico de envio (src/envio.mjs) le
+   `config.envio_ativo`. Aqui ele recebe a URL e a chave. */
+configurarEnv({ url: SUPABASE_URL, chave: CHAVE });
+
 const estado = {
   conectado: false, numero: null, desde: null, ultimaMensagem: null,
   erros: 0, respostas: 0, proativas: 0, repetidas: 0, resgates: 0,
-  juntadas: 0,
+  juntadas: 0, naoRespondidas: 0,
 };
 let sock = null;
 let qrAtual = null;
@@ -58,39 +70,27 @@ function confirmar(id) {
   if (!id) return;
   const v = jaVi.get(id);
   if (v) v.confirmada = true;
-  else jaVi.set(id, { t: Date.now(), confirmada: true });
 }
-/* Solta o id quando a mensagem NAO foi respondida, para que uma reentrega
-   do WhatsApp consiga processar (caso da Elisangela, 16/12 as 17:43). */
 function soltar(id) {
   if (!id) return;
-  const v = jaVi.get(id);
-  if (v && !v.confirmada) jaVi.delete(id);
+  jaVi.delete(id);
 }
 
 /* Fila por contato: uma resposta por vez por cliente. */
-const emAndamento = new Map();
-function porContato(chave, tarefa) {
-  const anterior = emAndamento.get(chave) || Promise.resolve();
-  const proxima = anterior.then(tarefa, tarefa).catch((e) => {
-    console.log("erro na fila do contato:", String((e && e.message) || e));
-  });
-  emAndamento.set(chave, proxima);
-  proxima.finally(() => {
-    if (emAndamento.get(chave) === proxima) emAndamento.delete(chave);
-  });
-  return proxima;
+const filas = new Map();
+function porContato(telefone, tarefa) {
+  const anterior = filas.get(telefone) || Promise.resolve();
+  const nova = anterior
+    .catch(() => {})
+    .then(tarefa)
+    .catch((e) => console.log("erro na fila do contato:", String((e && e.message) || e)))
+    .finally(() => { if (filas.get(telefone) === nova) filas.delete(telefone); });
+  filas.set(telefone, nova);
+  return nova;
 }
 
-// ---------- espera o cliente terminar de digitar ----------
-/* Dois casos quebravam:
-   1) o cliente manda "Oi" e logo depois "quero vender meu carro" — ela
-      respondia so o "Oi";
-   2) o cliente manda uma linha e JA COMECA a digitar a proxima — ela
-      respondia antes dele terminar e mandar.
-   Agora: espera JUNTAR_MS (5s) depois da ultima mensagem; se o WhatsApp
-   disser que ele esta digitando, segura ate JUNTAR_MAX_MS (30s); quando ele
-   para de digitar, responde 1,2s depois. */
+/* Junta mensagens picadas: o cliente escreve "oi" / "queria saber" / "do gol"
+   em tres mensagens. Sem isso ela respondia o "oi" sozinho. */
 const JUNTAR_MS = Number(process.env.JUNTAR_MS || 5000);
 const JUNTAR_MAX_MS = Number(process.env.JUNTAR_MAX_MS || 30000);
 /* O WhatsApp novo manda a presenca ("digitando") com o ID interno do
@@ -147,6 +147,13 @@ function soltarJuntar(telefone, forcar) {
     console.log("midia juntada de", telefone, "-", quantas, "arquivo(s), tipo:", tipo);
     porContato(telefone, async () => {
       estado.ultimaMensagem = new Date().toISOString();
+      if (!(await envioAtivo())) {
+        const okReg = await registrarNaoRespondida(telefone, "(" + tipo + " sem texto)", "kill switch");
+        estado.naoRespondidas = (estado.naoRespondidas || 0) + 1;
+        console.log("KILL SWITCH: midia de", telefone, "registrada e nao respondida", okReg ? "" : "(FALHOU registrar)");
+        for (const id of p.ids) confirmar(id);
+        return;
+      }
       await responderMidia(p.jid, telefone, tipo);
       for (const id of p.ids) confirmar(id);
     });
@@ -162,6 +169,16 @@ function soltarJuntar(telefone, forcar) {
   porContato(telefone, async () => {
     estado.ultimaMensagem = new Date().toISOString();
     guardarHistorico(telefone, "cliente", texto);
+    /* KILL SWITCH: desligado, nada sai e nada e gerado. A mensagem do
+       cliente fica REGISTRADA (mensagens + marcador de sistema) para o
+       dono responder pelo WhatsApp dele. */
+    if (!(await envioAtivo())) {
+      const okReg = await registrarNaoRespondida(telefone, texto, "kill switch");
+      estado.naoRespondidas = (estado.naoRespondidas || 0) + 1;
+      console.log("KILL SWITCH: mensagem de", telefone, "registrada e nao respondida", okReg ? "" : "(FALHOU registrar)");
+      for (const id of ids) confirmar(id);
+      return;
+    }
     const saiu = await responder(p.jid, telefone, texto);
     for (const id of ids) {
       if (saiu !== false) confirmar(id);
@@ -225,6 +242,8 @@ async function avisarDono(telefone, textoCliente, erro) {
     const msg = "ALERTA - falha na Lavinia\n\nCliente " + telefone + " ficou sem resposta automatica.\n" +
       "Mensagem dele: \"" + String(textoCliente).slice(0, 160) + "\"\nErro: " + String(erro).slice(0, 100) +
       "\n\nResponda esse cliente manualmente.";
+    /* Este envio e para o DONO, nao para cliente: fica fora do kill switch
+       de proposito (e por ele que o dono descobre a falha). */
     await sock.sendMessage(destino, { text: msg });
     console.log("avisei o dono sobre a falha com", telefone);
   } catch (e) {
@@ -326,7 +345,7 @@ async function conectar() {
           if (pend && pend.jid === jid) { fone = tel; break; }
         }
       }
-      /* 3o caminho: o proprio numero do evento (formato antigo, sem LID) */
+      /* 3o caminho: o formato antigo, que ja vinha com o telefone. */
       if (!fone) {
         const bruto = jid.split("@")[0].split(":")[0].replace(/\D/g, "");
         if (bruto.length >= 10 && bruto.length <= 13 && (juntando.has(bruto) || jid.endsWith("@s.whatsapp.net"))) {
@@ -467,38 +486,19 @@ async function tratar(m) {
    raramente gosta de digitar. Agora a ponte baixa o audio, manda para a
    funcao /transcrever (mesma chave do Google que a Lavinia ja usa) e o texto
    transcrito segue o caminho normal: entra na fila de 5s, vira historico e a
-   Lavinia responde como se o cliente tivesse escrito.
-   Se a transcricao falhar, cai no comportamento antigo (pede por escrito) —
-   o cliente nunca fica sem resposta. */
+   Lavinia responde como se o cliente tivesse escrito. */
 async function transcreverAudio(m) {
   try {
-    if (typeof downloadMediaMessage !== "function") {
-      console.log("audio: downloadMediaMessage indisponivel no Baileys");
-      return "";
-    }
-    const buf = await downloadMediaMessage(
-      { key: m.key, message: m.message },
-      "buffer",
-      {},
-      { logger: LOG, reuploadRequest: (msg) => sock.updateMediaMessage(msg) },
-    );
-    if (!buf || !buf.length) {
-      console.log("audio: download voltou vazio");
-      return "";
-    }
-    const segundos = Number(m.message?.audioMessage?.seconds || 0);
-    if (segundos > 180) {
-      console.log("audio: longo demais (" + segundos + "s), pedindo por escrito");
-      return "";
-    }
-    const mimetype = String(m.message?.audioMessage?.mimetype || "audio/ogg").split(";")[0];
+    const buffer = await downloadMediaMessage(m, "buffer", {}, { logger: pino({ level: "silent" }) });
+    if (!buffer) return "";
+    const b64 = Buffer.from(buffer).toString("base64");
     const resp = await fetch(SUPABASE_URL + "/functions/v1/transcrever", {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: CHAVE },
       body: JSON.stringify({
-        audio: Buffer.from(buf).toString("base64"),
-        mimetype,
-        segundos,
+        audio_base64: b64,
+        mimetype: m.message?.audioMessage?.mimetype || "audio/ogg",
+        segundos: Number(m.message?.audioMessage?.seconds || 0),
       }),
       signal: AbortSignal.timeout(60000),
     });
@@ -535,7 +535,7 @@ async function responderMidia(jid, telefone, tipo) {
   try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
   await esperar(1200);
   try {
-    await sock.sendMessage(jid, { text: frase });
+    await enviarCliente(sock, jid, frase, "midia");
     guardarHistorico(telefone, "ia", frase);
     estado.respostas++;
   } catch (e) {
@@ -560,9 +560,7 @@ async function responder(jid, telefone, limpo) {
     await esperar(1400);
     let saiu = true;
     try {
-      await sock.sendMessage(jid, {
-        text: "Opa, deu um probleminha aqui do meu lado. Pode me mandar sua mensagem de novo em instantes?",
-      });
+      await enviarCliente(sock, jid, "Opa, deu um probleminha aqui do meu lado. Pode me mandar sua mensagem de novo em instantes?", "falha");
       guardarHistorico(telefone, "ia", "(falha tecnica)");
       estado.respostas++;
     } catch (e2) {
@@ -584,7 +582,7 @@ async function responder(jid, telefone, limpo) {
     const ms = Number(esperas[i] || 0) || Math.min(3200, 600 + t.length * 22);
     try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
     await esperar(ms);
-    await sock.sendMessage(jid, { text: t });
+    await enviarCliente(sock, jid, t, "resposta");
     guardarHistorico(telefone, "ia", t);
     estado.respostas++;
   }
@@ -601,6 +599,7 @@ async function responder(jid, telefone, limpo) {
 const jaResgatado = new Map();
 async function resgatarSemResposta() {
   if (!SENHA_PAINEL) return;
+  if (!(await envioAtivo())) return;
   try {
     const r = await fetch(SUPABASE_URL + "/functions/v1/sem_resposta", {
       headers: { apikey: CHAVE, "x-senha": SENHA_PAINEL },
@@ -652,6 +651,16 @@ const ESPACO_PROATIVA_MS = 60000;
 
 async function buscarFila() {
   if (!SENHA_PAINEL) return;
+  /* KILL SWITCH: fila parada. As linhas continuam PENDENTES no banco
+     (enviado_em nulo), entao quando o envio voltar elas saem — nada se perde. */
+  if (!(await envioAtivo())) {
+    if (!buscarFila.avisou) {
+      console.log("KILL SWITCH: fila de envio parada (nada sai)");
+      buscarFila.avisou = true;
+    }
+    return;
+  }
+  buscarFila.avisou = false;
   if (Date.now() - ultimaProativa < ESPACO_PROATIVA_MS) {
     const faltam = Math.ceil((ESPACO_PROATIVA_MS - (Date.now() - ultimaProativa)) / 1000);
     console.log("fila: aguardando espacamento de 60s (" + faltam + "s)");
@@ -673,7 +682,8 @@ async function buscarFila() {
       try {
         try { await sock.sendPresenceUpdate("composing", jid); } catch (e) {}
         await esperar(1200);
-        await sock.sendMessage(jid, { text: String(item.texto || "") });
+        const r = await enviarCliente(sock, jid, String(item.texto || ""), "fila:" + item.motivo);
+        if (!r.enviado) throw new Error(r.motivo);
         try { await sock.sendPresenceUpdate("paused", jid); } catch (e) {}
         await marcarFila(item.id, null);
         estado.proativas = (estado.proativas || 0) + 1;
@@ -710,7 +720,7 @@ const servidor = http.createServer(async (req, res) => {
     return res.end("<h2>Escaneie no WhatsApp</h2><pre style='font-size:10px;line-height:10px'>" + svg + "</pre><meta http-equiv='refresh' content='20'>");
   }
   res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(estado, null, 1));
+  res.end(JSON.stringify({ ...estado, envio: estadoKillSwitch() }, null, 1));
 });
 servidor.listen(PORTA, () => console.log("ponte no ar na porta", PORTA));
 
