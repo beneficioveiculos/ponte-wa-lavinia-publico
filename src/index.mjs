@@ -577,10 +577,10 @@ async function transcreverAudio(m) {
     ligarMedidorMidia();
     try {
       buf = await downloadMediaMessage(
-        { key: m.key, message: m.message },
+        m,
         "buffer",
         {},
-        { logger: LOG, reuploadRequest: (msg) => sock.updateMediaMessage(msg) },
+        { logger: pino({ level: "silent" }), reuploadRequest: (msg) => sock.updateMediaMessage(msg) },
       );
     } catch (e) {
       info.download = "falhou";
